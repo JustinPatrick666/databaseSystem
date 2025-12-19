@@ -1,0 +1,44 @@
+# application.yml has been backed up and replaced because it previously contained invalid // comments.
+# The active configuration is now in application.properties.
+# If you need the YAML version, restore it from your backup.
+
+spring:
+  # 关闭 Spring Boot 默认的数据源自动配置，以便我们手动管理多个数据源
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+
+  # 数据源配置（我们会用 @ConfigurationProperties(prefix = "spring.datasource.<name>") 绑定）
+  datasource:
+    mysql:
+      url: jdbc:mysql://localhost:3306/practice?serverTimezone=UTC&useSSL=false&createDatabaseIfNotExist=true
+      username: root
+      password: 123456
+      driver-class-name: com.mysql.cj.jdbc.Driver
+      jpa:
+        database-platform: org.hibernate.dialect.MySQLDialect
+        hibernate:
+          ddl-auto: update # 主数据源可以更新 schema
+        show-sql: true
+
+    oracle:
+      url: jdbc:oracle:thin:@localhost:1521:orcl
+      username: practice_user
+      password: practice_password
+      driver-class-name: oracle.jdbc.OracleDriver
+      jpa:
+        database-platform: org.hibernate.dialect.OracleDialect
+        hibernate:
+          ddl-auto: update # 从数据源也设置为 update，以便自动创建表
+        show-sql: false
+
+    sqlserver:
+      url: jdbc:sqlserver://localhost:1434;databaseName=practice;trustServerCertificate=true
+      username: sa
+      password: 123456
+      driver-class-name: com.microsoft.sqlserver.jdbc.SQLServerDriver
+      jpa:
+        database-platform: org.hibernate.dialect.SQLServerDialect
+        hibernate:
+          ddl-auto: update # 从数据源也设置为 update，以便自动创建表
+        show-sql: false

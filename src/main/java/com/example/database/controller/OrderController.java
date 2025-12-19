@@ -1,0 +1,79 @@
+package com.example.database.controller;
+
+import com.example.database.controller.dto.CheckoutRequest;
+import com.example.database.entity.Order;
+import com.example.database.entity.User;
+import com.example.database.repository.mysql.MySqlUserRepository;
+import com.example.database.service.OrderService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.bind.annotation.*;
+
+import java.net.URI;
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/mysql/orders")
+public class OrderController {
+
+    private final OrderService orderService;
+    private final MySqlUserRepository userRepository;
+
+    public OrderController(OrderService orderService, MySqlUserRepository userRepository) {
+        this.orderService = orderService;
+        this.userRepository = userRepository;
+    }
+
+    @PostMapping
+    public ResponseEntity<Order> create(@RequestBody Order order) {
+        Order created = orderService.create(order);
+        return ResponseEntity.created(URI.create("/api/mysql/orders/" + created.getOrderId())).body(created);
+    }
+
+    @PostMapping("/checkout")
+    public ResponseEntity<?> checkout(@RequestBody CheckoutRequest req) {
+        try {
+            String userId = req.getUserId();
+            if (userId == null || userId.isBlank()) {
+                Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+                if (auth == null || auth.getName() == null) {
+                    return ResponseEntity.status(401).body("Unauthorized");
+                }
+                // find user by username or email
+                User u = userRepository.findAll().stream().filter(x -> auth.getName().equals(x.getUsername()) || auth.getName().equals(x.getEmail())).findFirst().orElse(null);
+                if (u == null) return ResponseEntity.status(400).body("User not found for authenticated principal");
+                userId = u.getUserId();
+            }
+
+            Order order = orderService.placeOrder(userId, req.getItems(), req.getPaymentMethod());
+            return ResponseEntity.created(URI.create("/api/mysql/orders/" + order.getOrderId())).body(order);
+        } catch (RuntimeException ex) {
+            return ResponseEntity.badRequest().body(ex.getMessage());
+        } catch (Exception e) {
+            return ResponseEntity.status(500).body("Internal error: " + e.getMessage());
+        }
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<Order> get(@PathVariable String id) {
+        return orderService.getById(id).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping
+    public ResponseEntity<List<Order>> list() {
+        return ResponseEntity.ok(orderService.listAll());
+    }
+
+    @PutMapping("/{id}")
+    public ResponseEntity<Order> update(@PathVariable String id, @RequestBody Order order) {
+        Order updated = orderService.update(id, order);
+        return ResponseEntity.ok(updated);
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable String id) {
+        orderService.delete(id);
+        return ResponseEntity.noContent().build();
+    }
+}
