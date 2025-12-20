@@ -2,9 +2,15 @@ package com.example.database.controller.auth;
 
 import com.example.database.entity.User;
 import com.example.database.repository.mysql.MySqlUserRepository;
+import com.example.database.security.CustomUserDetails;
 import com.example.database.security.JwtService;
-import com.example.database.service.UserService;
+import com.example.database.security.CustomUserDetailsService;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
@@ -18,13 +24,13 @@ public class AuthController {
     private final MySqlUserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
-    private final UserService userService;
+    private final CustomUserDetailsService userDetailsService;
 
-    public AuthController(MySqlUserRepository userRepository, PasswordEncoder passwordEncoder, JwtService jwtService, UserService userService) {
+    public AuthController(MySqlUserRepository userRepository, PasswordEncoder passwordEncoder, JwtService jwtService, CustomUserDetailsService userDetailsService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
-        this.userService = userService;
+        this.userDetailsService = userDetailsService;
     }
 
     @PostMapping("/login")
@@ -43,26 +49,5 @@ public class AuthController {
         List<String> roles = user.getRoles() == null ? List.of() : List.of(user.getRoles().split(","));
         String token = jwtService.generateToken(user.getUsername(), roles.stream().map(String::trim).collect(Collectors.toList()));
         return ResponseEntity.ok(new LoginResponse(token, user.getUsername(), roles));
-    }
-
-    @PostMapping("/register")
-    public ResponseEntity<LoginResponse> register(@RequestBody RegisterRequest req) {
-        // check uniqueness
-        boolean exists = userRepository.findAll().stream().anyMatch(u -> u.getUsername().equals(req.getUsername()) || u.getEmail().equals(req.getEmail()));
-        if (exists) {
-            return ResponseEntity.status(409).build();
-        }
-
-        User newUser = new User();
-        newUser.setUsername(req.getUsername());
-        newUser.setEmail(req.getEmail());
-        newUser.setPhone(req.getPhone());
-        newUser.setPassword(req.getPassword());
-        // userService.create will encode password and set default role
-        User created = userService.create(newUser);
-
-        List<String> roles = created.getRoles() == null ? List.of() : List.of(created.getRoles().split(","));
-        String token = jwtService.generateToken(created.getUsername(), roles.stream().map(String::trim).collect(Collectors.toList()));
-        return ResponseEntity.ok(new LoginResponse(token, created.getUsername(), roles));
     }
 }

@@ -47,7 +47,8 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public List<User> listAll() {
-        return userRepository.findAll();
+        // return only enabled users for listing
+        return userRepository.findByEnabledTrue();
     }
 
     @Override
@@ -65,6 +66,23 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public void delete(String id) {
-        userRepository.deleteById(id);
+        // soft delete: disable user
+        disable(id);
+    }
+
+    @Override
+    public void disable(String id) {
+        userRepository.findById(id).ifPresent(u -> {
+            u.setEnabled(false);
+            userRepository.save(u);
+        });
+    }
+
+    @Override
+    public void enable(String id) {
+        userRepository.findById(id).ifPresent(u -> {
+            u.setEnabled(true);
+            userRepository.save(u);
+        });
     }
 }

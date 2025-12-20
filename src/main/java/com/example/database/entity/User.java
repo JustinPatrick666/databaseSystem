@@ -58,6 +58,7 @@ public class User {
     @Column(name = "failed_login_attempts")
     private Integer failedLoginAttempts = 0;
 
+    @JsonIgnore
     @OneToMany(mappedBy = "user", fetch = FetchType.LAZY)
     private List<Order> orders;
 

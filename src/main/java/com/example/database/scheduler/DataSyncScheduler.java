@@ -7,6 +7,7 @@ import com.example.database.repository.sqlserver.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -72,18 +73,33 @@ public class DataSyncScheduler {
     @Autowired
     private SqlServerIdSequenceRepository sqlServerIdSequenceRepository;
 
+    // If false, we will skip cleanup (deletions) to avoid removing records created on other sources.
+    @Value("${datasync.cleanup.enabled:false}")
+    private boolean cleanupEnabled;
+
+    // Run a cleanup action only if cleanupEnabled is true
+    private void runCleanup(Runnable cleanupTask, String desc) {
+        if (!cleanupEnabled) {
+            logger.info("Cleanup disabled - skipping {}", desc);
+            return;
+        }
+        try {
+            cleanupTask.run();
+        } catch (Exception e) {
+            logger.error("Error during cleanup {}", desc, e);
+        }
+    }
+
     @Scheduled(fixedRate = 60000) // 每60秒执行一次
     public void syncDataFromMySql() {
         logger.info("Starting data synchronization from MySQL to other databases...");
         long start = System.currentTimeMillis();
         try {
-            syncUsers();
-            syncProducts();
-            syncInventories();
-            syncOrders();
-            syncOrderItems();
-            syncPayments();
-            syncIdSequences();
+            // new behavior: allow any DB to be a source. We will sync in order Oracle -> others, SqlServer -> others, MySQL -> others
+            // this keeps MySQL as authoritative (last applied), but ensures changes in any DB propagate.
+            syncFromOracle();
+            syncFromSqlServer();
+            syncFromMySql();
         } catch (Exception e) {
             logger.error("Unexpected error in syncDataFromMySql", e);
         } finally {
@@ -111,6 +127,343 @@ public class DataSyncScheduler {
         }
     }
 
+    // --- Sync as source: Oracle -> MySQL & SqlServer ---
+    private void syncFromOracle() {
+        // Users
+        List<User> users = oracleUserRepository.findAll();
+        logger.info("Oracle(source): found {} Users to sync", users.size());
+        syncToMySql(users, "Users");
+        syncToSqlServer(users, "Users");
+        // cleanup targets based on Oracle source
+        Set<String> ids = users.stream().map(User::getUserId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlUsers(ids), "cleanupMySqlUsers");
+        runCleanup(() -> cleanupSqlServerUsers(ids), "cleanupSqlServerUsers");
+
+        // Products
+        List<Product> products = oracleProductRepository.findAll();
+        logger.info("Oracle(source): found {} Products to sync", products.size());
+        syncToMySql(products, "Products");
+        syncToSqlServer(products, "Products");
+        Set<String> pids = products.stream().map(Product::getProductId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlProducts(pids), "cleanupMySqlProducts");
+        runCleanup(() -> cleanupSqlServerProducts(pids), "cleanupSqlServerProducts");
+
+        // Inventories
+        List<Inventory> invs = oracleInventoryRepository.findAll();
+        logger.info("Oracle(source): found {} Inventories to sync", invs.size());
+        syncToMySql(invs, "Inventories");
+        syncToSqlServer(invs, "Inventories");
+        Set<String> invIds = invs.stream().map(Inventory::getProductId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlInventories(invIds), "cleanupMySqlInventories");
+        runCleanup(() -> cleanupSqlServerInventories(invIds), "cleanupSqlServerInventories");
+
+        // Orders
+        List<Order> orders = oracleOrderRepository.findAll();
+        logger.info("Oracle(source): found {} Orders to sync", orders.size());
+        syncToMySql(orders, "Orders");
+        syncToSqlServer(orders, "Orders");
+        Set<String> oids = orders.stream().map(Order::getOrderId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlOrders(oids), "cleanupMySqlOrders");
+        runCleanup(() -> cleanupSqlServerOrders(oids), "cleanupSqlServerOrders");
+
+        // OrderItems
+        List<OrderItem> items = oracleOrderItemRepository.findAll();
+        logger.info("Oracle(source): found {} OrderItems to sync", items.size());
+        syncToMySql(items, "OrderItems");
+        syncToSqlServer(items, "OrderItems");
+        Set<String> itemKeys = items.stream().map(it -> it.getOrderId() + "|" + it.getProductId()).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlOrderItems(itemKeys), "cleanupMySqlOrderItems");
+        runCleanup(() -> cleanupSqlServerOrderItems(itemKeys), "cleanupSqlServerOrderItems");
+
+        // Payments
+        List<Payment> pays = oraclePaymentRepository.findAll();
+        logger.info("Oracle(source): found {} Payments to sync", pays.size());
+        syncToMySql(pays, "Payments");
+        syncToSqlServer(pays, "Payments");
+        Set<String> payIds = pays.stream().map(Payment::getPaymentId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlPayments(payIds), "cleanupMySqlPayments");
+        runCleanup(() -> cleanupSqlServerPayments(payIds), "cleanupSqlServerPayments");
+
+        // IdSequence
+        List<IdSequence> seqs = oracleIdSequenceRepository.findAll();
+        logger.info("Oracle(source): found {} IdSequence rows to sync", seqs.size());
+        syncToMySql(seqs, "IdSequence");
+        syncToSqlServer(seqs, "IdSequence");
+        Set<String> keys = seqs.stream().map(IdSequence::getKey).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlIdSequences(keys), "cleanupMySqlIdSequences");
+        runCleanup(() -> cleanupSqlServerIdSequences(keys), "cleanupSqlServerIdSequences");
+    }
+
+    // --- Sync as source: SqlServer -> MySQL & Oracle ---
+    private void syncFromSqlServer() {
+        List<User> users = sqlServerUserRepository.findAll();
+        logger.info("SqlServer(source): found {} Users to sync", users.size());
+        syncToMySql(users, "Users");
+        syncToOracle(users, "Users");
+        Set<String> ids = users.stream().map(User::getUserId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlUsers(ids), "cleanupMySqlUsers");
+        runCleanup(() -> cleanupOracleUsers(ids), "cleanupOracleUsers");
+
+        List<Product> products = sqlServerProductRepository.findAll();
+        logger.info("SqlServer(source): found {} Products to sync", products.size());
+        syncToMySql(products, "Products");
+        syncToOracle(products, "Products");
+        Set<String> pids = products.stream().map(Product::getProductId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlProducts(pids), "cleanupMySqlProducts");
+        runCleanup(() -> cleanupOracleProducts(pids), "cleanupOracleProducts");
+
+        List<Inventory> invs = sqlServerInventoryRepository.findAll();
+        logger.info("SqlServer(source): found {} Inventories to sync", invs.size());
+        syncToMySql(invs, "Inventories");
+        syncToOracle(invs, "Inventories");
+        Set<String> invIds = invs.stream().map(Inventory::getProductId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlInventories(invIds), "cleanupMySqlInventories");
+        runCleanup(() -> cleanupOracleInventories(invIds), "cleanupOracleInventories");
+
+        List<Order> orders = sqlServerOrderRepository.findAll();
+        logger.info("SqlServer(source): found {} Orders to sync", orders.size());
+        syncToMySql(orders, "Orders");
+        syncToOracle(orders, "Orders");
+        Set<String> oids = orders.stream().map(Order::getOrderId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlOrders(oids), "cleanupMySqlOrders");
+        runCleanup(() -> cleanupOracleOrders(oids), "cleanupOracleOrders");
+
+        List<OrderItem> items = sqlServerOrderItemRepository.findAll();
+        logger.info("SqlServer(source): found {} OrderItems to sync", items.size());
+        syncToMySql(items, "OrderItems");
+        syncToOracle(items, "OrderItems");
+        Set<String> itemKeys = items.stream().map(it -> it.getOrderId() + "|" + it.getProductId()).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlOrderItems(itemKeys), "cleanupMySqlOrderItems");
+        runCleanup(() -> cleanupOracleOrderItems(itemKeys), "cleanupOracleOrderItems");
+
+        List<Payment> pays = sqlServerPaymentRepository.findAll();
+        logger.info("SqlServer(source): found {} Payments to sync", pays.size());
+        syncToMySql(pays, "Payments");
+        syncToOracle(pays, "Payments");
+        Set<String> payIds = pays.stream().map(Payment::getPaymentId).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlPayments(payIds), "cleanupMySqlPayments");
+        runCleanup(() -> cleanupOraclePayments(payIds), "cleanupOraclePayments");
+
+        List<IdSequence> seqs = sqlServerIdSequenceRepository.findAll();
+        logger.info("SqlServer(source): found {} IdSequence rows to sync", seqs.size());
+        syncToMySql(seqs, "IdSequence");
+        syncToOracle(seqs, "IdSequence");
+        Set<String> keys = seqs.stream().map(IdSequence::getKey).collect(Collectors.toSet());
+        runCleanup(() -> cleanupMySqlIdSequences(keys), "cleanupMySqlIdSequences");
+        runCleanup(() -> cleanupOracleIdSequences(keys), "cleanupOracleIdSequences");
+    }
+
+    // --- Sync as source: MySQL -> Oracle & SqlServer (existing behavior preserved) ---
+    private void syncFromMySql() {
+        // reuse existing methods that are already implemented for MySQL as source
+        syncUsers();
+        syncProducts();
+        syncInventories();
+        syncOrders();
+        syncOrderItems();
+        syncPayments();
+        syncIdSequences();
+    }
+
+    // --- New: Sync to MySQL (upsert target using MySQL repositories) ---
+    @SuppressWarnings("unchecked")
+    public void syncToMySql(List<?> data, String entityName) {
+        final List<?> payload = (data == null) ? List.of() : data;
+        int count = payload.size();
+        switch (entityName) {
+            case "Users":
+                logger.info("MySQL: scheduling save of {} Users", count);
+                List<User> usersToSave = ((List<User>) payload).stream().map(u -> {
+                    User nu = new User();
+                    nu.setUserId(u.getUserId());
+                    nu.setUsername(u.getUsername());
+                    nu.setEmail(u.getEmail());
+                    nu.setPhone(u.getPhone());
+                    nu.setPassword(u.getPassword());
+                    nu.setRoles(u.getRoles());
+                    nu.setEnabled(u.isEnabled());
+                    nu.setLocked(u.isLocked());
+                    nu.setCreatedAt(u.getCreatedAt());
+                    nu.setUpdatedAt(u.getUpdatedAt());
+                    return nu;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> mySqlUserRepository.saveAll(usersToSave), "MySQL", "Users", count);
+                break;
+            case "Products":
+                logger.info("MySQL: scheduling save of {} Products", count);
+                List<Product> productsToSave = ((List<Product>) payload).stream().map(p -> {
+                    Product np = new Product();
+                    np.setProductId(p.getProductId());
+                    np.setProductName(p.getProductName());
+                    np.setDescription(p.getDescription());
+                    np.setPrice(p.getPrice());
+                    np.setCategory(p.getCategory());
+                    np.setCreatedAt(p.getCreatedAt());
+                    np.setUpdatedAt(p.getUpdatedAt());
+                    return np;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> mySqlProductRepository.saveAll(productsToSave), "MySQL", "Products", count);
+                break;
+            case "Inventories":
+                logger.info("MySQL: scheduling save of {} Inventories", count);
+                List<Inventory> invToSave = new ArrayList<>();
+                for (Inventory i : (List<Inventory>) payload) {
+                    String pid = i.getProductId();
+                    if (pid == null) {
+                        logger.warn("MySQL: skipping Inventory with null productId");
+                        continue;
+                    }
+                    if (!mySqlProductRepository.existsById(pid)) {
+                        logger.warn("MySQL: skipping Inventory for product {} because Product missing in MySQL", pid);
+                        continue;
+                    }
+                    Inventory ni = new Inventory();
+                    ni.setProductId(pid);
+                    ni.setStockQuantity(i.getStockQuantity());
+                    ni.setLastUpdated(i.getLastUpdated());
+                    invToSave.add(ni);
+                }
+                runSaveAllWithTimeout(() -> mySqlInventoryRepository.saveAll(invToSave), "MySQL", "Inventories", count);
+                break;
+            case "Orders":
+                logger.info("MySQL: scheduling save of {} Orders", count);
+                List<Order> ordersToSave = ((List<Order>) payload).stream().map(o -> {
+                    Order no = new Order();
+                    no.setOrderId(o.getOrderId());
+                    User u = new User(); u.setUserId(o.getUser().getUserId());
+                    no.setUser(u);
+                    no.setTotalAmount(o.getTotalAmount());
+                    no.setStatus(o.getStatus());
+                    no.setCreatedAt(o.getCreatedAt());
+                    no.setUpdatedAt(o.getUpdatedAt());
+                    return no;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> mySqlOrderRepository.saveAll(ordersToSave), "MySQL", "Orders", count);
+                break;
+            case "OrderItems":
+                logger.info("MySQL: scheduling save of {} OrderItems", count);
+                List<OrderItem> itemsToSave = ((List<OrderItem>) payload).stream().map(it -> {
+                    OrderItem ni = new OrderItem();
+                    ni.setOrderId(it.getOrderId());
+                    ni.setProductId(it.getProductId());
+                    if (it.getOrder() != null && it.getOrder().getOrderId() != null) {
+                        Order o = new Order();
+                        o.setOrderId(it.getOrder().getOrderId());
+                        ni.setOrder(o);
+                    }
+                    if (it.getProduct() != null && it.getProduct().getProductId() != null) {
+                        Product p = new Product();
+                        p.setProductId(it.getProduct().getProductId());
+                        ni.setProduct(p);
+                    }
+                    ni.setQuantity(it.getQuantity());
+                    ni.setUnitPrice(it.getUnitPrice());
+                    return ni;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> mySqlOrderItemRepository.saveAll(itemsToSave), "MySQL", "OrderItems", count);
+                break;
+            case "Payments":
+                logger.info("MySQL: scheduling save of {} Payments", count);
+                List<Payment> paysToSave = ((List<Payment>) payload).stream().map(p -> {
+                    Payment np = new Payment();
+                    np.setPaymentId(p.getPaymentId());
+                    Order o = new Order(); o.setOrderId(p.getOrder().getOrderId()); np.setOrder(o);
+                    np.setAmount(p.getAmount());
+                    np.setPaymentMethod(p.getPaymentMethod());
+                    np.setStatus(p.getStatus());
+                    np.setPaidAt(p.getPaidAt());
+                    np.setCreatedAt(p.getCreatedAt());
+                    return np;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> mySqlPaymentRepository.saveAll(paysToSave), "MySQL", "Payments", count);
+                break;
+            case "IdSequence":
+                logger.info("MySQL: scheduling save of {} IdSequence rows", count);
+                List<IdSequence> seqToSave = ((List<IdSequence>) payload).stream().map(s -> {
+                    IdSequence ns = new IdSequence();
+                    ns.setKey(s.getKey());
+                    ns.setNextVal(s.getNextVal());
+                    return ns;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> idSequenceRepository.saveAll(seqToSave), "MySQL", "IdSequence", count);
+                break;
+            default:
+                logger.warn("MySQL: unknown entity {}", entityName);
+        }
+    }
+
+    // --- New cleanup: remove rows in MySQL that are not present in source ---
+    private void cleanupMySqlUsers(Set<String> sourceIds) {
+        List<User> targets = mySqlUserRepository.findAll();
+        List<String> toDelete = targets.stream().map(User::getUserId).filter(id -> !sourceIds.contains(id)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} Users not present in source", toDelete.size());
+            mySqlUserRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    private void cleanupMySqlProducts(Set<String> sourceIds) {
+        List<Product> targets = mySqlProductRepository.findAll();
+        List<String> toDelete = targets.stream().map(Product::getProductId).filter(id -> !sourceIds.contains(id)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} Products not present in source", toDelete.size());
+            mySqlProductRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    private void cleanupMySqlInventories(Set<String> sourceIds) {
+        List<Inventory> targets = mySqlInventoryRepository.findAll();
+        List<String> toDelete = targets.stream().map(Inventory::getProductId).filter(id -> !sourceIds.contains(id)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} Inventories not present in source", toDelete.size());
+            mySqlInventoryRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    private void cleanupMySqlOrders(Set<String> sourceIds) {
+        List<Order> targets = mySqlOrderRepository.findAll();
+        List<String> toDelete = targets.stream().map(Order::getOrderId).filter(id -> !sourceIds.contains(id)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} Orders not present in source", toDelete.size());
+            mySqlOrderRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    private void cleanupMySqlOrderItems(Set<String> sourceKeys) {
+        List<OrderItem> targets = mySqlOrderItemRepository.findAll();
+        List<OrderItem.OrderItemId> idsToDelete = targets.stream()
+                .filter(t -> !sourceKeys.contains(t.getOrderId() + "|" + t.getProductId()))
+                .map(t -> {
+                    OrderItem.OrderItemId id = new OrderItem.OrderItemId();
+                    id.setOrderId(t.getOrderId());
+                    id.setProductId(t.getProductId());
+                    return id;
+                }).collect(Collectors.toList());
+        if (!idsToDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} OrderItems not present in source", idsToDelete.size());
+            mySqlOrderItemRepository.deleteAllByIdInBatch(idsToDelete);
+        }
+    }
+
+    private void cleanupMySqlPayments(Set<String> sourceIds) {
+        List<Payment> targets = mySqlPaymentRepository.findAll();
+        List<String> toDelete = targets.stream().map(Payment::getPaymentId).filter(id -> !sourceIds.contains(id)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} Payments not present in source", toDelete.size());
+            mySqlPaymentRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    private void cleanupMySqlIdSequences(Set<String> sourceKeys) {
+        List<IdSequence> targets = idSequenceRepository.findAll();
+        List<String> toDelete = targets.stream().map(IdSequence::getKey).filter(k -> !sourceKeys.contains(k)).collect(Collectors.toList());
+        if (!toDelete.isEmpty()) {
+            logger.info("MySQL: deleting {} IdSequence rows not present in source", toDelete.size());
+            idSequenceRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    // --- Sync as target: Oracle -> MySQL (existing behavior preserved) ---
     @SuppressWarnings("unchecked")
     public void syncToOracle(List<?> data, String entityName) {
         final List<?> payload = (data == null) ? List.of() : data;
@@ -242,129 +595,7 @@ public class DataSyncScheduler {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    public void syncToSqlServer(List<?> data, String entityName) {
-        final List<?> payload = (data == null) ? List.of() : data;
-        int count = payload.size();
-        switch (entityName) {
-            case "Users":
-                logger.info("SqlServer: scheduling save of {} Users", count);
-                List<User> usersToSave = ((List<User>) payload).stream().map(u -> {
-                    User nu = new User();
-                    nu.setUserId(u.getUserId());
-                    nu.setUsername(u.getUsername());
-                    nu.setEmail(u.getEmail());
-                    nu.setPhone(u.getPhone());
-                    nu.setPassword(u.getPassword());
-                    nu.setRoles(u.getRoles());
-                    nu.setEnabled(u.isEnabled());
-                    nu.setLocked(u.isLocked());
-                    nu.setCreatedAt(u.getCreatedAt());
-                    nu.setUpdatedAt(u.getUpdatedAt());
-                    return nu;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerUserRepository.saveAll(usersToSave), "SqlServer", "Users", count);
-                break;
-            case "Products":
-                logger.info("SqlServer: scheduling save of {} Products", count);
-                List<Product> productsToSave = ((List<Product>) payload).stream().map(p -> {
-                    Product np = new Product();
-                    np.setProductId(p.getProductId());
-                    np.setProductName(p.getProductName());
-                    np.setDescription(p.getDescription());
-                    np.setPrice(p.getPrice());
-                    np.setCategory(p.getCategory());
-                    np.setCreatedAt(p.getCreatedAt());
-                    np.setUpdatedAt(p.getUpdatedAt());
-                    return np;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerProductRepository.saveAll(productsToSave), "SqlServer", "Products", count);
-                break;
-            case "Inventories":
-                logger.info("SqlServer: scheduling save of {} Inventories", count);
-                List<Inventory> invToSave = new ArrayList<>();
-                for (Inventory i : (List<Inventory>) payload) {
-                    String pid = i.getProductId();
-                    if (pid == null) {
-                        logger.warn("SqlServer: skipping Inventory with null productId");
-                        continue;
-                    }
-                    if (!sqlServerProductRepository.existsById(pid)) {
-                        logger.warn("SqlServer: skipping Inventory for product {} because Product missing in SqlServer", pid);
-                        continue;
-                    }
-                    Inventory ni = new Inventory();
-                    ni.setProductId(pid);
-                    ni.setStockQuantity(i.getStockQuantity());
-                    ni.setLastUpdated(i.getLastUpdated());
-                    invToSave.add(ni);
-                }
-                runSaveAllWithTimeout(() -> sqlServerInventoryRepository.saveAll(invToSave), "SqlServer", "Inventories", count);
-                break;
-            case "Orders":
-                logger.info("SqlServer: scheduling save of {} Orders", count);
-                List<Order> ordersToSave = ((List<Order>) payload).stream().map(o -> {
-                    Order no = new Order();
-                    no.setOrderId(o.getOrderId());
-                    User u = new User(); u.setUserId(o.getUser().getUserId());
-                    no.setUser(u);
-                    no.setTotalAmount(o.getTotalAmount());
-                    no.setStatus(o.getStatus());
-                    no.setCreatedAt(o.getCreatedAt());
-                    no.setUpdatedAt(o.getUpdatedAt());
-                    return no;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerOrderRepository.saveAll(ordersToSave), "SqlServer", "Orders", count);
-                break;
-            case "OrderItems":
-                logger.info("SqlServer: scheduling save of {} OrderItems", count);
-                List<OrderItem> itemsToSave = ((List<OrderItem>) payload).stream().map(it -> {
-                    OrderItem ni = new OrderItem();
-                    // set composite key fields directly
-                    ni.setOrderId(it.getOrderId());
-                    ni.setProductId(it.getProductId());
-                    if (it.getOrder() != null && it.getOrder().getOrderId() != null) {
-                        Order o = new Order(); o.setOrderId(it.getOrder().getOrderId()); ni.setOrder(o);
-                    }
-                    if (it.getProduct() != null && it.getProduct().getProductId() != null) {
-                        Product p = new Product(); p.setProductId(it.getProduct().getProductId()); ni.setProduct(p);
-                    }
-                    ni.setQuantity(it.getQuantity());
-                    ni.setUnitPrice(it.getUnitPrice());
-                    return ni;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerOrderItemRepository.saveAll(itemsToSave), "SqlServer", "OrderItems", count);
-                break;
-            case "Payments":
-                logger.info("SqlServer: scheduling save of {} Payments", count);
-                List<Payment> paysToSave = ((List<Payment>) payload).stream().map(p -> {
-                    Payment np = new Payment();
-                    np.setPaymentId(p.getPaymentId());
-                    Order o = new Order(); o.setOrderId(p.getOrder().getOrderId()); np.setOrder(o);
-                    np.setAmount(p.getAmount());
-                    np.setPaymentMethod(p.getPaymentMethod());
-                    np.setStatus(p.getStatus());
-                    np.setPaidAt(p.getPaidAt());
-                    np.setCreatedAt(p.getCreatedAt());
-                    return np;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerPaymentRepository.saveAll(paysToSave), "SqlServer", "Payments", count);
-                break;
-            case "IdSequence":
-                logger.info("SqlServer: scheduling save of {} IdSequence rows", count);
-                List<IdSequence> seqToSaveSql = ((List<IdSequence>) payload).stream().map(s -> {
-                    IdSequence ns = new IdSequence();
-                    ns.setKey(s.getKey());
-                    ns.setNextVal(s.getNextVal());
-                    return ns;
-                }).collect(Collectors.toList());
-                runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(seqToSaveSql), "SqlServer", "IdSequence", count);
-                break;
-            default:
-                logger.warn("SqlServer: unknown entity {}", entityName);
-        }
-    }
-
+    // --- Sync as source: Oracle -> MySQL & SqlServer (existing behavior preserved) ---
     private void syncUsers() {
         List<User> users = mySqlUserRepository.findAll();
         logger.info("MySQL: found {} Users to sync", users.size());
@@ -594,6 +825,133 @@ public class DataSyncScheduler {
         if (!toDelete.isEmpty()) {
             logger.info("SqlServer: deleting {} IdSequence rows not present in MySQL", toDelete.size());
             sqlServerIdSequenceRepository.deleteAllByIdInBatch(toDelete);
+        }
+    }
+
+    // --- New: Sync to SqlServer (upsert target using SqlServer repositories) ---
+    @SuppressWarnings("unchecked")
+    public void syncToSqlServer(List<?> data, String entityName) {
+        final List<?> payload = (data == null) ? List.of() : data;
+        int count = payload.size();
+        switch (entityName) {
+            case "Users":
+                logger.info("SqlServer: scheduling save of {} Users", count);
+                List<User> usersToSave = ((List<User>) payload).stream().map(u -> {
+                    User nu = new User();
+                    nu.setUserId(u.getUserId());
+                    nu.setUsername(u.getUsername());
+                    nu.setEmail(u.getEmail());
+                    nu.setPhone(u.getPhone());
+                    nu.setPassword(u.getPassword());
+                    nu.setRoles(u.getRoles());
+                    nu.setEnabled(u.isEnabled());
+                    nu.setLocked(u.isLocked());
+                    nu.setCreatedAt(u.getCreatedAt());
+                    nu.setUpdatedAt(u.getUpdatedAt());
+                    return nu;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerUserRepository.saveAll(usersToSave), "SqlServer", "Users", count);
+                break;
+            case "Products":
+                logger.info("SqlServer: scheduling save of {} Products", count);
+                List<Product> productsToSave = ((List<Product>) payload).stream().map(p -> {
+                    Product np = new Product();
+                    np.setProductId(p.getProductId());
+                    np.setProductName(p.getProductName());
+                    np.setDescription(p.getDescription());
+                    np.setPrice(p.getPrice());
+                    np.setCategory(p.getCategory());
+                    np.setCreatedAt(p.getCreatedAt());
+                    np.setUpdatedAt(p.getUpdatedAt());
+                    return np;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerProductRepository.saveAll(productsToSave), "SqlServer", "Products", count);
+                break;
+            case "Inventories":
+                logger.info("SqlServer: scheduling save of {} Inventories", count);
+                List<Inventory> invToSave = new ArrayList<>();
+                for (Inventory i : (List<Inventory>) payload) {
+                    String pid = i.getProductId();
+                    if (pid == null) {
+                        logger.warn("SqlServer: skipping Inventory with null productId");
+                        continue;
+                    }
+                    if (!sqlServerProductRepository.existsById(pid)) {
+                        logger.warn("SqlServer: skipping Inventory for product {} because Product missing in SqlServer", pid);
+                        continue;
+                    }
+                    Inventory ni = new Inventory();
+                    ni.setProductId(pid);
+                    ni.setStockQuantity(i.getStockQuantity());
+                    ni.setLastUpdated(i.getLastUpdated());
+                    invToSave.add(ni);
+                }
+                runSaveAllWithTimeout(() -> sqlServerInventoryRepository.saveAll(invToSave), "SqlServer", "Inventories", count);
+                break;
+            case "Orders":
+                logger.info("SqlServer: scheduling save of {} Orders", count);
+                List<Order> ordersToSave = ((List<Order>) payload).stream().map(o -> {
+                    Order no = new Order();
+                    no.setOrderId(o.getOrderId());
+                    User u = new User(); u.setUserId(o.getUser().getUserId());
+                    no.setUser(u);
+                    no.setTotalAmount(o.getTotalAmount());
+                    no.setStatus(o.getStatus());
+                    no.setCreatedAt(o.getCreatedAt());
+                    no.setUpdatedAt(o.getUpdatedAt());
+                    return no;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerOrderRepository.saveAll(ordersToSave), "SqlServer", "Orders", count);
+                break;
+            case "OrderItems":
+                logger.info("SqlServer: scheduling save of {} OrderItems", count);
+                List<OrderItem> itemsToSave = ((List<OrderItem>) payload).stream().map(it -> {
+                    OrderItem ni = new OrderItem();
+                    ni.setOrderId(it.getOrderId());
+                    ni.setProductId(it.getProductId());
+                    if (it.getOrder() != null && it.getOrder().getOrderId() != null) {
+                        Order o = new Order();
+                        o.setOrderId(it.getOrder().getOrderId());
+                        ni.setOrder(o);
+                    }
+                    if (it.getProduct() != null && it.getProduct().getProductId() != null) {
+                        Product p = new Product();
+                        p.setProductId(it.getProduct().getProductId());
+                        ni.setProduct(p);
+                    }
+                    ni.setQuantity(it.getQuantity());
+                    ni.setUnitPrice(it.getUnitPrice());
+                    return ni;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerOrderItemRepository.saveAll(itemsToSave), "SqlServer", "OrderItems", count);
+                break;
+            case "Payments":
+                logger.info("SqlServer: scheduling save of {} Payments", count);
+                List<Payment> paysToSave = ((List<Payment>) payload).stream().map(p -> {
+                    Payment np = new Payment();
+                    np.setPaymentId(p.getPaymentId());
+                    Order o = new Order(); o.setOrderId(p.getOrder().getOrderId()); np.setOrder(o);
+                    np.setAmount(p.getAmount());
+                    np.setPaymentMethod(p.getPaymentMethod());
+                    np.setStatus(p.getStatus());
+                    np.setPaidAt(p.getPaidAt());
+                    np.setCreatedAt(p.getCreatedAt());
+                    return np;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerPaymentRepository.saveAll(paysToSave), "SqlServer", "Payments", count);
+                break;
+            case "IdSequence":
+                logger.info("SqlServer: scheduling save of {} IdSequence rows", count);
+                List<IdSequence> seqToSave = ((List<IdSequence>) payload).stream().map(s -> {
+                    IdSequence ns = new IdSequence();
+                    ns.setKey(s.getKey());
+                    ns.setNextVal(s.getNextVal());
+                    return ns;
+                }).collect(Collectors.toList());
+                runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(seqToSave), "SqlServer", "IdSequence", count);
+                break;
+            default:
+                logger.warn("SqlServer: unknown entity {}", entityName);
         }
     }
 

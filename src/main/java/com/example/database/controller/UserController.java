@@ -3,6 +3,7 @@ package com.example.database.controller;
 import com.example.database.controller.dto.UserCreateRequest;
 import com.example.database.controller.dto.UserUpdateRequest;
 import com.example.database.entity.User;
+import com.example.database.repository.mysql.MySqlUserRepository;
 import com.example.database.service.UserService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -21,9 +22,11 @@ import java.util.List;
 public class UserController {
 
     private final UserService userService;
+    private final MySqlUserRepository userRepository;
 
-    public UserController(UserService userService) {
+    public UserController(UserService userService, MySqlUserRepository userRepository) {
         this.userService = userService;
+        this.userRepository = userRepository;
     }
 
     // 管理员创建用户（若需要开放注册，前端应调用 /api/auth/register）
@@ -67,7 +70,7 @@ public class UserController {
         return ResponseEntity.ok(updated);
     }
 
-    // 管理员删除用户
+    // 管理员删除用户 (soft-delete)
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Void> delete(@PathVariable String id) {
@@ -82,8 +85,8 @@ public class UserController {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null) return ResponseEntity.status(401).build();
         String username = auth.getName();
-        // find user by username or email
-        return userService.listAll().stream().filter(u -> username.equals(u.getUsername()) || username.equals(u.getEmail())).findFirst().map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+        // find user by username or email using repository (includes disabled users)
+        return userRepository.findByUsernameOrEmail(username, username).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
     }
 
     // 当前登录用户更新自己信息
@@ -93,7 +96,7 @@ public class UserController {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null) return ResponseEntity.status(401).build();
         String username = auth.getName();
-        return userService.listAll().stream().filter(u -> username.equals(u.getUsername()) || username.equals(u.getEmail())).findFirst().map(existing -> {
+        return userRepository.findByUsernameOrEmail(username, username).map(existing -> {
             User update = new User();
             update.setUsername(req.getUsername());
             update.setEmail(req.getEmail());

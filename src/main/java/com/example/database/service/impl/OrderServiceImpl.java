@@ -74,6 +74,16 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    public org.springframework.data.domain.Page<Order> listByUser(String userId, org.springframework.data.domain.Pageable pageable) {
+        return orderRepository.findByUser_UserId(userId, pageable);
+    }
+
+    @Override
+    public org.springframework.data.domain.Page<Order> listAll(org.springframework.data.domain.Pageable pageable) {
+        return orderRepository.findAll(pageable);
+    }
+
+    @Override
     public Order placeOrder(String userId, List<OrderItemRequest> items, String paymentMethod) {
         // validate user
         User user = userRepository.findById(userId).orElseThrow(() -> new RuntimeException("User not found"));

@@ -17,8 +17,21 @@ async function authFetch(path, options = {}) {
     localStorage.removeItem('username')
     throw new Error('Unauthorized')
   }
+  // 204 No Content -> null
   if (res.status === 204) return null
+
   const text = await res.text()
+  // 非 2xx 返回时抛出带状态和响应体的错误，便于前端排查（401 已单独处理）
+  if (!res.ok) {
+    let body = text
+    try { body = text ? JSON.parse(text) : text } catch (e) { /* keep raw text */ }
+    const msg = (body && body.message) ? body.message : (typeof body === 'string' ? body : JSON.stringify(body))
+    const err = new Error(`HTTP ${res.status} ${res.statusText}: ${msg}`)
+    err.status = res.status
+    err.body = body
+    throw err
+  }
+
   return text ? JSON.parse(text) : null
 }
 
@@ -64,6 +77,12 @@ export async function createUser(body) { return authFetch('http://localhost:8080
 export async function updateUser(id, body) { return authFetch(`http://localhost:8080/api/mysql/users/${id}`, { method: 'PUT', body: JSON.stringify(body) }) }
 export async function deleteUser(id) { return authFetch(`http://localhost:8080/api/mysql/users/${id}`, { method: 'DELETE' }) }
 
+// 当前登录用户 API
+// GET /api/mysql/users/me
+export async function getCurrentUser() { return authFetch('http://localhost:8080/api/mysql/users/me', { method: 'GET' }) }
+// PUT /api/mysql/users/me  body: UserUpdateRequest { username, email, phone?, password? }
+export async function updateCurrentUser(body) { return authFetch('http://localhost:8080/api/mysql/users/me', { method: 'PUT', body: JSON.stringify(body) }) }
+
 // helper: find current user record by username
 export async function getCurrentUserRecord() {
   const username = getUsername()
@@ -79,6 +98,32 @@ export async function getOrder(id) { return authFetch(`http://localhost:8080/api
 export async function createOrder(body) { return authFetch('http://localhost:8080/api/mysql/orders', { method: 'POST', body: JSON.stringify(body) }) }
 export async function updateOrder(id, body) { return authFetch(`http://localhost:8080/api/mysql/orders/${id}`, { method: 'PUT', body: JSON.stringify(body) }) }
 export async function deleteOrder(id) { return authFetch(`http://localhost:8080/api/mysql/orders/${id}`, { method: 'DELETE' }) }
+
+// Admin: list all orders with pageable support
+export async function listAdminOrders(params = {}) {
+  const base = 'http://localhost:8080/api/admin/orders'
+  const url = new URL(base)
+  if (params.page !== undefined) url.searchParams.set('page', params.page)
+  if (params.size !== undefined) url.searchParams.set('size', params.size)
+  if (params.sort) {
+    if (Array.isArray(params.sort)) params.sort.forEach(s => url.searchParams.append('sort', s))
+    else url.searchParams.set('sort', params.sort)
+  }
+  return authFetch(url.toString(), { method: 'GET' })
+}
+
+// Order history (current authenticated user's orders) - supports Pageable params
+export async function listOrderHistory(params = {}) {
+  const base = 'http://localhost:8080/api/mysql/orders/history'
+  const url = new URL(base)
+  if (params.page !== undefined) url.searchParams.set('page', params.page)
+  if (params.size !== undefined) url.searchParams.set('size', params.size)
+  if (params.sort) {
+    if (Array.isArray(params.sort)) params.sort.forEach(s => url.searchParams.append('sort', s))
+    else url.searchParams.set('sort', params.sort)
+  }
+  return authFetch(url.toString(), { method: 'GET' })
+}
 
 // Checkout API：提交订单（包含 items），后端会校验库存、创建 Order/OrderItem/Payment 并返回创建的 Order
 export async function checkout(body) { return authFetch('http://localhost:8080/api/mysql/orders/checkout', { method: 'POST', body: JSON.stringify(body) }) }
@@ -116,8 +161,26 @@ export async function updateInventory(productId, body) { return authFetch(`http:
 export async function deleteInventory(productId) { return authFetch(`http://localhost:8080/api/mysql/inventories/${productId}`, { method: 'DELETE' }) }
 
 // Payments API
-export async function listPayments() { return authFetch('http://localhost:8080/api/mysql/payments', { method: 'GET' }) }
+export async function listPayments(params = {}) {
+  const base = 'http://localhost:8080/api/mysql/payments'
+  const url = new URL(base)
+  if (params.page !== undefined) url.searchParams.set('page', params.page)
+  if (params.size !== undefined) url.searchParams.set('size', params.size)
+  if (params.sort) {
+    if (Array.isArray(params.sort)) params.sort.forEach(s => url.searchParams.append('sort', s))
+    else url.searchParams.set('sort', params.sort)
+  }
+  return authFetch(url.toString(), { method: 'GET' })
+}
 export async function getPayment(id) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'GET' }) }
 export async function createPayment(body) { return authFetch('http://localhost:8080/api/mysql/payments', { method: 'POST', body: JSON.stringify(body) }) }
 export async function updatePayment(id, body) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'PUT', body: JSON.stringify(body) }) }
 export async function deletePayment(id) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'DELETE' }) }
+
+// SQL Console (admin) execute
+export async function executeSQL(body = {}, maxRows) {
+  const base = 'http://localhost:8080/api/admin/sql/console/execute'
+  const url = new URL(base)
+  if (maxRows !== undefined && maxRows !== null) url.searchParams.set('maxRows', String(maxRows))
+  return authFetch(url.toString(), { method: 'POST', body: JSON.stringify(body) })
+}

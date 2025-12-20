@@ -1,18 +1,14 @@
 package com.example.database.security;
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jws;
-import io.jsonwebtoken.JwtException;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.SignatureAlgorithm;
+import io.jsonwebtoken.*;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.nio.charset.StandardCharsets;
 import java.security.Key;
 import java.util.Date;
 import java.util.List;
+import java.util.stream.Collectors;
 
 @Service
 public class JwtService {
@@ -21,16 +17,13 @@ public class JwtService {
     private final long expirationMs;
 
     public JwtService(@Value("${jwt.secret}") String secret, @Value("${jwt.expiration-ms}") long expirationMs) {
-        if (secret == null || secret.length() < 32) {
-            throw new IllegalArgumentException("JWT secret must be defined and at least 32 characters long");
-        }
-        this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.key = Keys.hmacShaKeyFor(secret.getBytes());
         this.expirationMs = expirationMs;
     }
 
     public String generateToken(String username, List<String> roles) {
         long now = System.currentTimeMillis();
-        String rolesStr = (roles == null || roles.isEmpty()) ? "" : String.join(",", roles);
+        String rolesStr = String.join(",", roles == null ? List.of() : roles);
         return Jwts.builder()
                 .setSubject(username)
                 .claim("roles", rolesStr)
@@ -54,16 +47,12 @@ public class JwtService {
     }
 
     public String extractUsername(String token) {
-        Jws<Claims> jws = parseToken(token);
-        return jws.getBody().getSubject();
+        return parseToken(token).getBody().getSubject();
     }
 
     public List<String> extractRoles(String token) {
-        Jws<Claims> jws = parseToken(token);
-        Object rolesObj = jws.getBody().get("roles");
-        if (rolesObj == null) return List.of();
-        String roles = String.valueOf(rolesObj);
-        if (roles.isBlank()) return List.of();
+        String roles = (String) parseToken(token).getBody().get("roles");
+        if (roles == null || roles.isBlank()) return List.of();
         return List.of(roles.split(","));
     }
 }

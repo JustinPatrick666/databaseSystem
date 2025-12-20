@@ -9,13 +9,13 @@
     </el-header>
     <el-container>
       <el-aside width="220px">
-        <el-menu router default-active="/home">
-          <el-menu-item index="/home">🏠 首页</el-menu-item>
+        <el-menu router default-active="/app/home">
+          <el-menu-item index="/app/home">🏠 首页</el-menu-item>
           <!-- 购物车已移除：下单在商品详情页完成 -->
-          <el-menu-item index="/orders">🧾 我的订单</el-menu-item>
-          <el-menu-item index="/profile">👤 个人中心</el-menu-item>
-          <el-menu-item index="/security">🔒 账户安全</el-menu-item>
-          <el-menu-item index="/support">💬 客服帮助</el-menu-item>
+          <el-menu-item index="/app/orders">🧾 我的订单</el-menu-item>
+          <el-menu-item index="/app/profile">👤 个人中心</el-menu-item>
+          <el-menu-item index="/app/security">🔒 账户安全</el-menu-item>
+          <el-menu-item index="/app/support">💬 客服帮助</el-menu-item>
         </el-menu>
       </el-aside>
       <el-main style="padding:16px;overflow:auto">
@@ -33,7 +33,7 @@ export default {
       localStorage.removeItem('userId')
       this.$router.push('/')
     },
-    goProfile() { this.$router.push('/profile') }
+    goProfile() { this.$router.push('/app/profile') }
   }
 }
 </script>

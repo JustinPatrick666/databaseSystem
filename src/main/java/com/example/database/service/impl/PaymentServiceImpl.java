@@ -5,6 +5,8 @@ import com.example.database.entity.Order;
 import com.example.database.repository.mysql.MySqlPaymentRepository;
 import com.example.database.repository.mysql.MySqlOrderRepository;
 import com.example.database.service.PaymentService;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -57,5 +59,9 @@ public class PaymentServiceImpl implements PaymentService {
     public void delete(String id) {
         paymentRepository.deleteById(id);
     }
-}
 
+    @Override
+    public Page<Payment> list(Pageable pageable) {
+        return paymentRepository.findAll(pageable);
+    }
+}
