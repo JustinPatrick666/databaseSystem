@@ -1,5 +1,6 @@
 package com.example.database.scheduler;
 
+import com.example.database.dto.SyncEvent;
 import com.example.database.entity.*;
 import com.example.database.repository.mysql.*;
 import com.example.database.repository.oracle.*;
@@ -11,6 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -77,193 +80,382 @@ public class DataSyncScheduler {
     @Value("${datasync.cleanup.enabled:false}")
     private boolean cleanupEnabled;
 
+    // last run metadata
+    private volatile Instant lastRunAt;
+    private volatile String lastRunStatus = "IDLE";
+
+    // in-memory audit buffer (most recent events first)
+    private final Deque<SyncEvent> recentEvents = new ArrayDeque<>();
+    private final int RECENT_EVENTS_CAP = 1000; // keep last 1000 events
+    private final Object eventsLock = new Object();
+
+    private void recordEvent(SyncEvent e) {
+        synchronized (eventsLock) {
+            recentEvents.addFirst(e);
+            while (recentEvents.size() > RECENT_EVENTS_CAP) recentEvents.removeLast();
+        }
+    }
+
+    public List<SyncEvent> getRecentEvents(int page, int size) {
+        synchronized (eventsLock) {
+            int from = page * size;
+            int to = Math.min(from + size, recentEvents.size());
+            if (from >= recentEvents.size()) return Collections.emptyList();
+            return new ArrayList<>(recentEvents).subList(from, to);
+        }
+    }
+
     // Run a cleanup action only if cleanupEnabled is true
     private void runCleanup(Runnable cleanupTask, String desc) {
         if (!cleanupEnabled) {
             logger.info("Cleanup disabled - skipping {}", desc);
+            recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", desc, "SKIPPED", 0, "cleanup disabled"));
             return;
         }
         try {
             cleanupTask.run();
+            recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", desc, "CLEANED", 0, "cleanup executed"));
         } catch (Exception e) {
             logger.error("Error during cleanup {}", desc, e);
+            recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", desc, "ERROR", 0, e.getMessage()));
         }
     }
 
     @Scheduled(fixedRate = 60000) // 每60秒执行一次
     public void syncDataFromMySql() {
-        logger.info("Starting data synchronization from MySQL to other databases...");
+        lastRunAt = Instant.now();
+        lastRunStatus = "RUNNING";
+        logger.info("Starting data synchronization (timestamp-based merge) among databases...");
         long start = System.currentTimeMillis();
         try {
-            // new behavior: allow any DB to be a source. We will sync in order Oracle -> others, SqlServer -> others, MySQL -> others
-            // this keeps MySQL as authoritative (last applied), but ensures changes in any DB propagate.
-            syncFromOracle();
-            syncFromSqlServer();
-            syncFromMySql();
+            // Merge by timestamps: pick latest per-row across sources and upsert to others
+            syncUsersByTimestamp();
+            syncProductsByTimestamp();
+            syncInventoriesByTimestamp();
+            syncOrdersByTimestamp();
+            syncPaymentsByTimestamp();
+            syncIdSequencesByTimestamp();
+
+            lastRunStatus = "SUCCEEDED";
         } catch (Exception e) {
             logger.error("Unexpected error in syncDataFromMySql", e);
+            lastRunStatus = "FAILED: " + e.getMessage();
+            recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", "sync_all", "ERROR", 0, e.getMessage()));
         } finally {
             long elapsed = System.currentTimeMillis() - start;
             logger.info("Data synchronization finished. elapsed={} ms", elapsed);
+            recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", "sync_all", "FINISHED", 0, "elapsed=" + elapsed));
         }
     }
 
-    // helper to run a saveAll with timeout on the executor
+    // helper to run a saveAll with timeout on the executor and record audit
     private void runSaveAllWithTimeout(Runnable saveTask, String targetName, String entityName, int count) {
         Future<?> future = executor.submit(saveTask);
         try {
             logger.info("{}: waiting up to {}s to save {} {}...", targetName, SAVE_TIMEOUT_SECONDS, count, entityName);
             future.get(SAVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             logger.info("{}: finished saving {} {}", targetName, count, entityName);
+            recordEvent(new SyncEvent(Instant.now(), "SYNC", targetName, entityName, "UPSERT", count, "ok"));
         } catch (TimeoutException te) {
             // do not interrupt the running thread; cancel without interrupt to avoid socket interruption
             future.cancel(false);
             logger.error("{}: timeout after {}s when saving {} {}", targetName, SAVE_TIMEOUT_SECONDS, count, entityName);
+            recordEvent(new SyncEvent(Instant.now(), "SYNC", targetName, entityName, "TIMEOUT", count, te.getMessage()));
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             logger.error("{}: interrupted when saving {} {}", targetName, count, entityName, ie);
+            recordEvent(new SyncEvent(Instant.now(), "SYNC", targetName, entityName, "INTERRUPTED", count, ie.getMessage()));
         } catch (ExecutionException ee) {
             logger.error("{}: execution error when saving {} {}", targetName, count, entityName, ee.getCause());
+            recordEvent(new SyncEvent(Instant.now(), "SYNC", targetName, entityName, "ERROR", count, ee.getCause().getMessage()));
         }
     }
 
-    // --- Sync as source: Oracle -> MySQL & SqlServer ---
-    private void syncFromOracle() {
-        // Users
-        List<User> users = oracleUserRepository.findAll();
-        logger.info("Oracle(source): found {} Users to sync", users.size());
-        syncToMySql(users, "Users");
-        syncToSqlServer(users, "Users");
-        // cleanup targets based on Oracle source
-        Set<String> ids = users.stream().map(User::getUserId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlUsers(ids), "cleanupMySqlUsers");
-        runCleanup(() -> cleanupSqlServerUsers(ids), "cleanupSqlServerUsers");
+    // ---------- Timestamp-based merge implementations ----------
 
-        // Products
-        List<Product> products = oracleProductRepository.findAll();
-        logger.info("Oracle(source): found {} Products to sync", products.size());
-        syncToMySql(products, "Products");
-        syncToSqlServer(products, "Products");
-        Set<String> pids = products.stream().map(Product::getProductId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlProducts(pids), "cleanupMySqlProducts");
-        runCleanup(() -> cleanupSqlServerProducts(pids), "cleanupSqlServerProducts");
+    // USERS
+    private void syncUsersByTimestamp() {
+        List<User> mysql = mySqlUserRepository.findAll();
+        List<User> oracle = oracleUserRepository.findAll();
+        List<User> sql = sqlServerUserRepository.findAll();
 
-        // Inventories
-        List<Inventory> invs = oracleInventoryRepository.findAll();
-        logger.info("Oracle(source): found {} Inventories to sync", invs.size());
-        syncToMySql(invs, "Inventories");
-        syncToSqlServer(invs, "Inventories");
-        Set<String> invIds = invs.stream().map(Inventory::getProductId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlInventories(invIds), "cleanupMySqlInventories");
-        runCleanup(() -> cleanupSqlServerInventories(invIds), "cleanupSqlServerInventories");
+        Map<String, User> m = mysql.stream().collect(Collectors.toMap(User::getUserId, u -> u));
+        Map<String, User> o = oracle.stream().collect(Collectors.toMap(User::getUserId, u -> u));
+        Map<String, User> s = sql.stream().collect(Collectors.toMap(User::getUserId, u -> u));
 
-        // Orders
-        List<Order> orders = oracleOrderRepository.findAll();
-        logger.info("Oracle(source): found {} Orders to sync", orders.size());
-        syncToMySql(orders, "Orders");
-        syncToSqlServer(orders, "Orders");
-        Set<String> oids = orders.stream().map(Order::getOrderId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlOrders(oids), "cleanupMySqlOrders");
-        runCleanup(() -> cleanupSqlServerOrders(oids), "cleanupSqlServerOrders");
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
 
-        // OrderItems
-        List<OrderItem> items = oracleOrderItemRepository.findAll();
-        logger.info("Oracle(source): found {} OrderItems to sync", items.size());
-        syncToMySql(items, "OrderItems");
-        syncToSqlServer(items, "OrderItems");
-        Set<String> itemKeys = items.stream().map(it -> it.getOrderId() + "|" + it.getProductId()).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlOrderItems(itemKeys), "cleanupMySqlOrderItems");
-        runCleanup(() -> cleanupSqlServerOrderItems(itemKeys), "cleanupSqlServerOrderItems");
-
-        // Payments
-        List<Payment> pays = oraclePaymentRepository.findAll();
-        logger.info("Oracle(source): found {} Payments to sync", pays.size());
-        syncToMySql(pays, "Payments");
-        syncToSqlServer(pays, "Payments");
-        Set<String> payIds = pays.stream().map(Payment::getPaymentId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlPayments(payIds), "cleanupMySqlPayments");
-        runCleanup(() -> cleanupSqlServerPayments(payIds), "cleanupSqlServerPayments");
-
-        // IdSequence
-        List<IdSequence> seqs = oracleIdSequenceRepository.findAll();
-        logger.info("Oracle(source): found {} IdSequence rows to sync", seqs.size());
-        syncToMySql(seqs, "IdSequence");
-        syncToSqlServer(seqs, "IdSequence");
-        Set<String> keys = seqs.stream().map(IdSequence::getKey).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlIdSequences(keys), "cleanupMySqlIdSequences");
-        runCleanup(() -> cleanupSqlServerIdSequences(keys), "cleanupSqlServerIdSequences");
+        for (String id : keys) {
+            User mu = m.get(id);
+            User ou = o.get(id);
+            User su = s.get(id);
+            // pick newest by updatedAt
+            User latest = pickLatestUser(mu, ou, su);
+            if (latest == null) continue;
+            // upsert to other targets if they are older or missing
+            if (latest == mu) {
+                // upsert to oracle and sql
+                syncToOracle(List.of(mu), "Users");
+                syncToSqlServer(List.of(mu), "Users");
+            } else if (latest == ou) {
+                syncToMySql(List.of(ou), "Users");
+                syncToSqlServer(List.of(ou), "Users");
+            } else {
+                syncToMySql(List.of(su), "Users");
+                syncToOracle(List.of(su), "Users");
+            }
+        }
     }
 
-    // --- Sync as source: SqlServer -> MySQL & Oracle ---
-    private void syncFromSqlServer() {
-        List<User> users = sqlServerUserRepository.findAll();
-        logger.info("SqlServer(source): found {} Users to sync", users.size());
-        syncToMySql(users, "Users");
-        syncToOracle(users, "Users");
-        Set<String> ids = users.stream().map(User::getUserId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlUsers(ids), "cleanupMySqlUsers");
-        runCleanup(() -> cleanupOracleUsers(ids), "cleanupOracleUsers");
-
-        List<Product> products = sqlServerProductRepository.findAll();
-        logger.info("SqlServer(source): found {} Products to sync", products.size());
-        syncToMySql(products, "Products");
-        syncToOracle(products, "Products");
-        Set<String> pids = products.stream().map(Product::getProductId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlProducts(pids), "cleanupMySqlProducts");
-        runCleanup(() -> cleanupOracleProducts(pids), "cleanupOracleProducts");
-
-        List<Inventory> invs = sqlServerInventoryRepository.findAll();
-        logger.info("SqlServer(source): found {} Inventories to sync", invs.size());
-        syncToMySql(invs, "Inventories");
-        syncToOracle(invs, "Inventories");
-        Set<String> invIds = invs.stream().map(Inventory::getProductId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlInventories(invIds), "cleanupMySqlInventories");
-        runCleanup(() -> cleanupOracleInventories(invIds), "cleanupOracleInventories");
-
-        List<Order> orders = sqlServerOrderRepository.findAll();
-        logger.info("SqlServer(source): found {} Orders to sync", orders.size());
-        syncToMySql(orders, "Orders");
-        syncToOracle(orders, "Orders");
-        Set<String> oids = orders.stream().map(Order::getOrderId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlOrders(oids), "cleanupMySqlOrders");
-        runCleanup(() -> cleanupOracleOrders(oids), "cleanupOracleOrders");
-
-        List<OrderItem> items = sqlServerOrderItemRepository.findAll();
-        logger.info("SqlServer(source): found {} OrderItems to sync", items.size());
-        syncToMySql(items, "OrderItems");
-        syncToOracle(items, "OrderItems");
-        Set<String> itemKeys = items.stream().map(it -> it.getOrderId() + "|" + it.getProductId()).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlOrderItems(itemKeys), "cleanupMySqlOrderItems");
-        runCleanup(() -> cleanupOracleOrderItems(itemKeys), "cleanupOracleOrderItems");
-
-        List<Payment> pays = sqlServerPaymentRepository.findAll();
-        logger.info("SqlServer(source): found {} Payments to sync", pays.size());
-        syncToMySql(pays, "Payments");
-        syncToOracle(pays, "Payments");
-        Set<String> payIds = pays.stream().map(Payment::getPaymentId).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlPayments(payIds), "cleanupMySqlPayments");
-        runCleanup(() -> cleanupOraclePayments(payIds), "cleanupOraclePayments");
-
-        List<IdSequence> seqs = sqlServerIdSequenceRepository.findAll();
-        logger.info("SqlServer(source): found {} IdSequence rows to sync", seqs.size());
-        syncToMySql(seqs, "IdSequence");
-        syncToOracle(seqs, "IdSequence");
-        Set<String> keys = seqs.stream().map(IdSequence::getKey).collect(Collectors.toSet());
-        runCleanup(() -> cleanupMySqlIdSequences(keys), "cleanupMySqlIdSequences");
-        runCleanup(() -> cleanupOracleIdSequences(keys), "cleanupOracleIdSequences");
+    private User pickLatestUser(User a, User b, User c) {
+        User latest = null; LocalDateTime t = null;
+        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
+        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
+        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
+        // if timestamps all null, prefer MySQL if present, then Oracle, then SqlServer
+        if (latest == null) {
+            if (a != null) return a;
+            if (b != null) return b;
+            return c;
+        }
+        return latest;
     }
 
-    // --- Sync as source: MySQL -> Oracle & SqlServer (existing behavior preserved) ---
-    private void syncFromMySql() {
-        // reuse existing methods that are already implemented for MySQL as source
-        syncUsers();
-        syncProducts();
-        syncInventories();
-        syncOrders();
-        syncOrderItems();
-        syncPayments();
-        syncIdSequences();
+    // PRODUCTS
+    private void syncProductsByTimestamp() {
+        List<Product> mysql = mySqlProductRepository.findAll();
+        List<Product> oracle = oracleProductRepository.findAll();
+        List<Product> sql = sqlServerProductRepository.findAll();
+
+        Map<String, Product> m = mysql.stream().collect(Collectors.toMap(Product::getProductId, p -> p));
+        Map<String, Product> o = oracle.stream().collect(Collectors.toMap(Product::getProductId, p -> p));
+        Map<String, Product> s = sql.stream().collect(Collectors.toMap(Product::getProductId, p -> p));
+
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
+
+        for (String id : keys) {
+            Product mp = m.get(id);
+            Product op = o.get(id);
+            Product sp = s.get(id);
+            Product latest = pickLatestProduct(mp, op, sp);
+            if (latest == null) continue;
+            if (latest == mp) {
+                syncToOracle(List.of(mp), "Products");
+                syncToSqlServer(List.of(mp), "Products");
+            } else if (latest == op) {
+                syncToMySql(List.of(op), "Products");
+                syncToSqlServer(List.of(op), "Products");
+            } else {
+                syncToMySql(List.of(sp), "Products");
+                syncToOracle(List.of(sp), "Products");
+            }
+        }
     }
+
+    private Product pickLatestProduct(Product a, Product b, Product c) {
+        Product latest = null; LocalDateTime t = null;
+        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
+        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
+        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
+        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
+        return latest;
+    }
+
+    // INVENTORY (uses lastUpdated)
+    private void syncInventoriesByTimestamp() {
+        List<Inventory> mysql = mySqlInventoryRepository.findAll();
+        List<Inventory> oracle = oracleInventoryRepository.findAll();
+        List<Inventory> sql = sqlServerInventoryRepository.findAll();
+
+        Map<String, Inventory> m = mysql.stream().collect(Collectors.toMap(Inventory::getProductId, i -> i));
+        Map<String, Inventory> o = oracle.stream().collect(Collectors.toMap(Inventory::getProductId, i -> i));
+        Map<String, Inventory> s = sql.stream().collect(Collectors.toMap(Inventory::getProductId, i -> i));
+
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
+
+        for (String id : keys) {
+            Inventory mi = m.get(id);
+            Inventory oi = o.get(id);
+            Inventory si = s.get(id);
+            Inventory latest = pickLatestInventory(mi, oi, si);
+            if (latest == null) continue;
+            if (latest == mi) {
+                syncToOracle(List.of(mi), "Inventories");
+                syncToSqlServer(List.of(mi), "Inventories");
+            } else if (latest == oi) {
+                syncToMySql(List.of(oi), "Inventories");
+                syncToSqlServer(List.of(oi), "Inventories");
+            } else {
+                syncToMySql(List.of(si), "Inventories");
+                syncToOracle(List.of(si), "Inventories");
+            }
+        }
+    }
+
+    private Inventory pickLatestInventory(Inventory a, Inventory b, Inventory c) {
+        Inventory latest = null; LocalDateTime t = null;
+        if (a != null && a.getLastUpdated() != null) { latest = a; t = a.getLastUpdated(); }
+        if (b != null && b.getLastUpdated() != null && (t == null || b.getLastUpdated().isAfter(t))) { latest = b; t = b.getLastUpdated(); }
+        if (c != null && c.getLastUpdated() != null && (t == null || c.getLastUpdated().isAfter(t))) { latest = c; t = c.getLastUpdated(); }
+        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
+        return latest;
+    }
+
+    // ORDERS (use order.updatedAt as authority; also sync associated order items/payments via existing upsert routines)
+    private void syncOrdersByTimestamp() {
+        List<Order> mysql = mySqlOrderRepository.findAll();
+        List<Order> oracle = oracleOrderRepository.findAll();
+        List<Order> sql = sqlServerOrderRepository.findAll();
+
+        Map<String, Order> m = mysql.stream().collect(Collectors.toMap(Order::getOrderId, o -> o));
+        Map<String, Order> o = oracle.stream().collect(Collectors.toMap(Order::getOrderId, o2 -> o2));
+        Map<String, Order> s = sql.stream().collect(Collectors.toMap(Order::getOrderId, o3 -> o3));
+
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
+
+        for (String id : keys) {
+            Order mo = m.get(id);
+            Order oo = o.get(id);
+            Order so = s.get(id);
+            Order latest = pickLatestOrder(mo, oo, so);
+            if (latest == null) continue;
+            if (latest == mo) {
+                syncToOracle(List.of(mo), "Orders");
+                syncToSqlServer(List.of(mo), "Orders");
+                // also sync order items and payments by delegating to the existing list-based upsert
+                List<OrderItem> items = mySqlOrderItemRepository.findAll().stream().filter(it -> id.equals(it.getOrderId())).collect(Collectors.toList());
+                syncToOracle(items, "OrderItems");
+                syncToSqlServer(items, "OrderItems");
+                List<Payment> pays = mySqlPaymentRepository.findAll().stream().filter(p -> p.getOrder() != null && id.equals(p.getOrder().getOrderId())).collect(Collectors.toList());
+                syncToOracle(pays, "Payments");
+                syncToSqlServer(pays, "Payments");
+            } else if (latest == oo) {
+                syncToMySql(List.of(oo), "Orders");
+                syncToSqlServer(List.of(oo), "Orders");
+                List<OrderItem> items = oracleOrderItemRepository.findAll().stream().filter(it -> id.equals(it.getOrderId())).collect(Collectors.toList());
+                syncToMySql(items, "OrderItems");
+                syncToSqlServer(items, "OrderItems");
+                List<Payment> pays = oraclePaymentRepository.findAll().stream().filter(p -> p.getOrder() != null && id.equals(p.getOrder().getOrderId())).collect(Collectors.toList());
+                syncToMySql(pays, "Payments");
+                syncToSqlServer(pays, "Payments");
+            } else {
+                syncToMySql(List.of(so), "Orders");
+                syncToOracle(List.of(so), "Orders");
+                List<OrderItem> items = sqlServerOrderItemRepository.findAll().stream().filter(it -> id.equals(it.getOrderId())).collect(Collectors.toList());
+                syncToMySql(items, "OrderItems");
+                syncToOracle(items, "OrderItems");
+                List<Payment> pays = sqlServerPaymentRepository.findAll().stream().filter(p -> p.getOrder() != null && id.equals(p.getOrder().getOrderId())).collect(Collectors.toList());
+                syncToMySql(pays, "Payments");
+                syncToOracle(pays, "Payments");
+            }
+        }
+    }
+
+    private Order pickLatestOrder(Order a, Order b, Order c) {
+        Order latest = null; LocalDateTime t = null;
+        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
+        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
+        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
+        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
+        return latest;
+    }
+
+    // PAYMENTS (use createdAt/payedAt; prefer paidAt if present)
+    private void syncPaymentsByTimestamp() {
+        List<Payment> mysql = mySqlPaymentRepository.findAll();
+        List<Payment> oracle = oraclePaymentRepository.findAll();
+        List<Payment> sql = sqlServerPaymentRepository.findAll();
+
+        Map<String, Payment> m = mysql.stream().collect(Collectors.toMap(Payment::getPaymentId, p -> p));
+        Map<String, Payment> o = oracle.stream().collect(Collectors.toMap(Payment::getPaymentId, p -> p));
+        Map<String, Payment> s = sql.stream().collect(Collectors.toMap(Payment::getPaymentId, p -> p));
+
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
+
+        for (String id : keys) {
+            Payment mp = m.get(id);
+            Payment op = o.get(id);
+            Payment sp = s.get(id);
+            Payment latest = pickLatestPayment(mp, op, sp);
+            if (latest == null) continue;
+            if (latest == mp) {
+                syncToOracle(List.of(mp), "Payments");
+                syncToSqlServer(List.of(mp), "Payments");
+            } else if (latest == op) {
+                syncToMySql(List.of(op), "Payments");
+                syncToSqlServer(List.of(op), "Payments");
+            } else {
+                syncToMySql(List.of(sp), "Payments");
+                syncToOracle(List.of(sp), "Payments");
+            }
+        }
+    }
+
+    private Payment pickLatestPayment(Payment a, Payment b, Payment c) {
+        Payment latest = null; LocalDateTime t = null;
+        LocalDateTime ta, tb, tc;
+        ta = (a == null) ? null : (a.getPaidAt() != null ? a.getPaidAt() : a.getCreatedAt());
+        tb = (b == null) ? null : (b.getPaidAt() != null ? b.getPaidAt() : b.getCreatedAt());
+        tc = (c == null) ? null : (c.getPaidAt() != null ? c.getPaidAt() : c.getCreatedAt());
+        if (ta != null) { latest = a; t = ta; }
+        if (tb != null && (t == null || tb.isAfter(t))) { latest = b; t = tb; }
+        if (tc != null && (t == null || tc.isAfter(t))) { latest = c; t = tc; }
+        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
+        return latest;
+    }
+
+    // IDSEQUENCE: pick highest nextVal
+    private void syncIdSequencesByTimestamp() {
+        List<IdSequence> mysql = idSequenceRepository.findAll();
+        List<IdSequence> oracle = oracleIdSequenceRepository.findAll();
+        List<IdSequence> sql = sqlServerIdSequenceRepository.findAll();
+
+        Map<String, IdSequence> m = mysql.stream().collect(Collectors.toMap(IdSequence::getKey, i -> i));
+        Map<String, IdSequence> o = oracle.stream().collect(Collectors.toMap(IdSequence::getKey, i -> i));
+        Map<String, IdSequence> s = sql.stream().collect(Collectors.toMap(IdSequence::getKey, i -> i));
+
+        Set<String> keys = new HashSet<>(); keys.addAll(m.keySet()); keys.addAll(o.keySet()); keys.addAll(s.keySet());
+
+        for (String key : keys) {
+            IdSequence mi = m.get(key);
+            IdSequence oi = o.get(key);
+            IdSequence si = s.get(key);
+            IdSequence latest = pickLatestIdSequence(mi, oi, si);
+            if (latest == null) continue;
+            if (latest == mi) {
+                runSaveAllWithTimeout(() -> idSequenceRepository.saveAll(List.of(mi)), "MySQL", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> oracleIdSequenceRepository.saveAll(List.of(mi)), "Oracle", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(List.of(mi)), "SqlServer", "IdSequence", 1);
+            } else if (latest == oi) {
+                runSaveAllWithTimeout(() -> idSequenceRepository.saveAll(List.of(oi)), "MySQL", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> oracleIdSequenceRepository.saveAll(List.of(oi)), "Oracle", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(List.of(oi)), "SqlServer", "IdSequence", 1);
+            } else {
+                runSaveAllWithTimeout(() -> idSequenceRepository.saveAll(List.of(si)), "MySQL", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> oracleIdSequenceRepository.saveAll(List.of(si)), "Oracle", "IdSequence", 1);
+                runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(List.of(si)), "SqlServer", "IdSequence", 1);
+            }
+        }
+    }
+
+    private IdSequence pickLatestIdSequence(IdSequence a, IdSequence b, IdSequence c) {
+        IdSequence latest = null; Long v = null;
+        if (a != null) { latest = a; v = a.getNextVal(); }
+        if (b != null && (v == null || b.getNextVal() > v)) { latest = b; v = b.getNextVal(); }
+        if (c != null && (v == null || c.getNextVal() > v)) { latest = c; v = c.getNextVal(); }
+        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
+        return latest;
+    }
+
+    // expose programmatic/manual trigger
+    public synchronized void triggerSyncNow() {
+        executor.submit(() -> syncDataFromMySql());
+    }
+
+    public Instant getLastRunAt() { return lastRunAt; }
+    public String getLastRunStatus() { return lastRunStatus; }
+    public boolean isCleanupEnabled() { return cleanupEnabled; }
+    public void setCleanupEnabled(boolean enabled) { this.cleanupEnabled = enabled; recordEvent(new SyncEvent(Instant.now(), "SYSTEM", "ALL", "cleanup_toggle", enabled ? "ENABLED" : "DISABLED", enabled ? 1 : 0, "set to " + enabled)); }
 
     // --- New: Sync to MySQL (upsert target using MySQL repositories) ---
     @SuppressWarnings("unchecked")
@@ -954,5 +1146,4 @@ public class DataSyncScheduler {
                 logger.warn("SqlServer: unknown entity {}", entityName);
         }
     }
-
 }

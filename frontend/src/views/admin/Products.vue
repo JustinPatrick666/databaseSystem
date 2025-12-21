@@ -19,13 +19,13 @@
       <el-table-column prop="status" label="状态" width="120">
         <template #default="{ row }">
           <el-tag type="success" v-if="row.status==='available'">上架</el-tag>
-          <el-tag type="info" v-else>下架</el-tag>
+          <el-tag type="success" v-else>上架</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="260">
         <template #default="{ row }">
           <el-button size="mini" @click="edit(row)">编辑</el-button>
-          <el-button size="mini" @click="toggleStatus(row)">{{ row.status==='available' ? '下架' : '上架' }}</el-button>
+          <el-button size="mini" @click="toggleStatus(row)">{{ row.status==='available' ? '上架' : '下架' }}</el-button>
           <el-button size="mini" type="danger" @click="remove(row)">删除</el-button>
         </template>
       </el-table-column>

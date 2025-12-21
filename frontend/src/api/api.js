@@ -146,6 +146,21 @@ export async function listProducts(params = {}) {
     if (Array.isArray(params.sort)) params.sort.forEach(s => url.searchParams.append('sort', s))
     else url.searchParams.set('sort', params.sort)
   }
+  // optional filters: category, keyword, and any other extra params
+  if (params.category !== undefined) url.searchParams.set('category', params.category)
+  if (params.keyword !== undefined) {
+    const v = params.keyword
+    url.searchParams.set('keyword', v)
+    // support backends expecting q or name
+    url.searchParams.set('q', v)
+    url.searchParams.set('name', v)
+  }
+  // include any other params not explicitly handled
+  Object.keys(params).forEach(k => {
+    if (['page','size','sort','category','keyword'].includes(k)) return
+    const v = params[k]
+    if (v !== undefined && v !== null) url.searchParams.set(k, String(v))
+  })
   return authFetch(url.toString(), { method: 'GET' })
 }
 export async function getProduct(id) { return authFetch(`http://localhost:8080/api/mysql/products/${id}`, { method: 'GET' }) }
@@ -176,6 +191,22 @@ export async function getPayment(id) { return authFetch(`http://localhost:8080/a
 export async function createPayment(body) { return authFetch('http://localhost:8080/api/mysql/payments', { method: 'POST', body: JSON.stringify(body) }) }
 export async function updatePayment(id, body) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'PUT', body: JSON.stringify(body) }) }
 export async function deletePayment(id) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'DELETE' }) }
+
+// Data sync admin APIs
+export async function triggerSync() { return authFetch('http://localhost:8080/api/admin/sync/trigger', { method: 'POST' }) }
+export async function getSyncStatus() { return authFetch('http://localhost:8080/api/admin/sync/status', { method: 'GET' }) }
+export async function setSyncCleanup(enabled) {
+  const url = new URL('http://localhost:8080/api/admin/sync/cleanup')
+  url.searchParams.set('enabled', enabled ? 'true' : 'false')
+  return authFetch(url.toString(), { method: 'POST' })
+}
+export async function getSyncAudit(params = {}) {
+  const base = 'http://localhost:8080/api/admin/sync/audit'
+  const url = new URL(base)
+  if (params.page !== undefined) url.searchParams.set('page', params.page)
+  if (params.size !== undefined) url.searchParams.set('size', params.size)
+  return authFetch(url.toString(), { method: 'GET' })
+}
 
 // SQL Console (admin) execute
 export async function executeSQL(body = {}, maxRows) {

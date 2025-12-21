@@ -34,9 +34,9 @@ public class OrderController {
     }
 
     @PostMapping
-    public ResponseEntity<Order> create(@RequestBody Order order) {
+    public ResponseEntity<OrderDto> create(@RequestBody Order order) {
         Order created = orderService.create(order);
-        return ResponseEntity.created(URI.create("/api/mysql/orders/" + created.getOrderId())).body(created);
+        return ResponseEntity.created(URI.create("/api/mysql/orders/" + created.getOrderId())).body(toDto(created));
     }
 
     @PostMapping("/checkout")
@@ -55,7 +55,7 @@ public class OrderController {
             }
 
             Order order = orderService.placeOrder(userId, req.getItems(), req.getPaymentMethod());
-            return ResponseEntity.created(URI.create("/api/mysql/orders/" + order.getOrderId())).body(order);
+            return ResponseEntity.created(URI.create("/api/mysql/orders/" + order.getOrderId())).body(toDto(order));
         } catch (RuntimeException ex) {
             return ResponseEntity.badRequest().body(ex.getMessage());
         } catch (Exception e) {
@@ -64,19 +64,21 @@ public class OrderController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<Order> get(@PathVariable String id) {
-        return orderService.getById(id).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+    public ResponseEntity<OrderDto> get(@PathVariable String id) {
+        return orderService.getById(id).map(o -> ResponseEntity.ok(toDto(o))).orElse(ResponseEntity.notFound().build());
     }
 
     @GetMapping
-    public ResponseEntity<List<Order>> list() {
-        return ResponseEntity.ok(orderService.listAll());
+    public ResponseEntity<List<OrderDto>> list() {
+        List<Order> orders = orderService.listAll();
+        List<OrderDto> dtos = orders.stream().map(this::toDto).collect(Collectors.toList());
+        return ResponseEntity.ok(dtos);
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<Order> update(@PathVariable String id, @RequestBody Order order) {
+    public ResponseEntity<OrderDto> update(@PathVariable String id, @RequestBody Order order) {
         Order updated = orderService.update(id, order);
-        return ResponseEntity.ok(updated);
+        return ResponseEntity.ok(toDto(updated));
     }
 
     @DeleteMapping("/{id}")

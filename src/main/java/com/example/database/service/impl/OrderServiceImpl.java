@@ -51,7 +51,7 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public Optional<Order> getById(String id) {
-        return orderRepository.findById(id);
+        return orderRepository.findByOrderId(id);
     }
 
     @Override

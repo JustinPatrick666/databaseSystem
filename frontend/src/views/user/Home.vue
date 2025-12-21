@@ -48,6 +48,7 @@ export default {
       currentPage: 1,
       pageSize: 8,
       totalElements: 0,
+      serverPaging: false,
       // product detail dialog
       // detail dialog removed: navigate to product detail page instead
     }
@@ -71,22 +72,55 @@ export default {
       })
     },
     pagedProducts() {
-      // when using server pagination `products` already contains current page content
-      return this.products
+      // if server-side pagination is active, products already contains current page
+      if (this.serverPaging) return this.products
+
+      // local mode: apply filtering and client-side paging
+      const all = this.filteredProducts
+      const start = (this.currentPage - 1) * this.pageSize
+      return all.slice(start, start + this.pageSize)
+    }
+  },
+  watch: {
+    filterCategory() {
+      this.currentPage = 1
+      if (this.serverPaging) this.loadPage(0)
+      else this.syncLocalTotal()
+    },
+    keyword() {
+      this.currentPage = 1
+      if (this.serverPaging) this.loadPage(0)
+      else this.syncLocalTotal()
+    },
+    products() {
+      this.syncLocalTotal()
     }
   },
   methods: {
+    syncLocalTotal() {
+      // only update totalElements in local (non-server) mode
+      if (!this.serverPaging) {
+        this.totalElements = this.filteredProducts.length
+      }
+    },
     async loadPage(pageIndex) {
       try {
-        const page = await this.$api.listProducts({ page: pageIndex, size: this.pageSize, sort: 'productName,asc' })
+        const params = { page: pageIndex, size: this.pageSize, sort: 'productName,asc' }
+        if (this.filterCategory) params.category = this.filterCategory
+        if (this.keyword) params.keyword = this.keyword
+        const page = await this.$api.listProducts(params)
         if (page && page.content) {
           this.products = page.content.map(p => ({ id: p.productId || p.id || p.productID, name: p.productName || p.name, category: p.category || '', price: p.price }))
           this.categories = Array.from(new Set(this.products.map(p => p.category).filter(Boolean)))
           this.totalElements = page.totalElements || (page.total || 0)
+          this.serverPaging = true
           this.currentPage = (page.number || 0) + 1
         }
       } catch (e) {
         // ignore and keep local sample
+        // ensure totalElements matches local sample
+        this.serverPaging = false
+        this.syncLocalTotal()
       }
     },
 

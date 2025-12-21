@@ -48,6 +48,37 @@
       </div>
       <div v-else>暂无数据</div>
     </el-card>
+    
+    <el-card style="margin-top:16px">
+      <div style="font-weight:600;margin-bottom:12px">同步审计</div>
+      <div v-if="auditLoading">加载中...</div>
+      <div v-else>
+        <el-table :data="auditItems" style="width:100%" :max-height="300">
+          <el-table-column prop="happenedAt" label="时间">
+            <template #default="{ row }">{{ formatTime(row.happenedAt) }}</template>
+          </el-table-column>
+          <el-table-column prop="source" label="来源" />
+          <el-table-column prop="target" label="目标" />
+          <el-table-column prop="entityName" label="实体" />
+          <el-table-column prop="action" label="操作" />
+          <el-table-column prop="count" label="数量" />
+          <el-table-column label="详情">
+            <template #default="{ row }"><pre style="white-space:pre-wrap;max-height:140px;overflow:auto">{{ row.details || JSON.stringify(row.raw).slice(0,200) }}</pre></template>
+          </el-table-column>
+        </el-table>
+
+        <div style="margin-top:8px;text-align:right">
+          <el-pagination
+            background
+            :page-size="auditSize"
+            :current-page.sync="auditPage"
+            :total="auditTotal"
+            @current-change="onAuditPageChange"
+            layout="prev, pager, next"
+          />
+        </div>
+      </div>
+    </el-card>
   </div>
 </template>
 
@@ -68,9 +99,17 @@ export default {
       metricMode: 'count', // 'count' or 'sales'
       tooltip: { show: false, text: '', style: {} },
       timer: null
+      ,
+      // audit
+      auditItems: [],
+      auditPage: 0,
+      auditSize: 10,
+      auditTotal: 0,
+      auditLoading: false
     }
   },
   async created() { await this.loadStats(); this.timer = setInterval(() => this.loadStats(), 60000) },
+  async mounted() { await this.loadAudit(this.auditPage) },
   beforeUnmount() { if (this.timer) clearInterval(this.timer) },
   methods: {
     isToday(dt) {
@@ -193,6 +232,46 @@ export default {
     onMetricChange() {
       // recompute series from cached allOrders
       this._recentOrders = this.build7DaySeries(this._allOrders, this.metricMode)
+    },
+    async loadAudit(page = 0) {
+      this.auditLoading = true
+      try {
+        const res = await this.$api.getSyncAudit({ page, size: this.auditSize })
+        let items = []
+        if (res && res.content) {
+          items = res.content
+          this.auditTotal = res.totalElements || (res.total && Number(res.total)) || (items.length + page * this.auditSize)
+        } else if (Array.isArray(res)) {
+          items = res
+          this.auditTotal = items.length
+        }
+        this.auditItems = (items || []).map(it => ({
+          happenedAt: it.happenedAt || it.happened_at || it.timestamp || it.createdAt || null,
+          source: it.source || null,
+          target: it.target || null,
+          entityName: it.entityName || it.entity_name || it.entity || null,
+          action: it.action || null,
+          count: it.count || 0,
+          details: it.details || it.message || null,
+          raw: it
+        }))
+      } catch (e) {
+        console.error('loadAudit error', e)
+      } finally {
+        this.auditLoading = false
+      }
+    },
+    onAuditPageChange(page) {
+      this.auditPage = page - 1
+      this.loadAudit(this.auditPage)
+    },
+    formatTime(t) {
+      if (!t) return '-'
+      try {
+        const d = new Date(t)
+        if (isNaN(d)) return String(t)
+        return d.toLocaleString()
+      } catch (e) { return String(t) }
     },
     showTooltip(e, v, i) {
       try {

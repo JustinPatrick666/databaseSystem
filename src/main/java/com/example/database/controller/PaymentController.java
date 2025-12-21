@@ -24,36 +24,39 @@ public class PaymentController {
     }
 
     @PostMapping
-    public ResponseEntity<Payment> create(@RequestBody Payment payment) {
+    public ResponseEntity<PaymentListDto> create(@RequestBody Payment payment) {
         Payment created = paymentService.create(payment);
-        return ResponseEntity.created(URI.create("/api/mysql/payments/" + created.getPaymentId())).body(created);
+        PaymentListDto dto = toDto(created);
+        return ResponseEntity.created(URI.create("/api/mysql/payments/" + created.getPaymentId())).body(dto);
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<Payment> get(@PathVariable String id) {
-        return paymentService.getById(id).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+    public ResponseEntity<PaymentListDto> get(@PathVariable String id) {
+        return paymentService.getById(id).map(p -> ResponseEntity.ok(toDto(p))).orElse(ResponseEntity.notFound().build());
     }
 
     @GetMapping
     public ResponseEntity<Page<PaymentListDto>> list(Pageable pageable) {
         Page<Payment> page = paymentService.list(pageable);
-        List<PaymentListDto> dtos = page.getContent().stream().map(p -> {
-            String orderId = (p.getOrder() == null) ? null : p.getOrder().getOrderId();
-            return new PaymentListDto(p.getPaymentId(), orderId, p.getAmount(), p.getPaymentMethod(), p.getStatus(), p.getPaidAt(), p.getCreatedAt());
-        }).collect(Collectors.toList());
+        List<PaymentListDto> dtos = page.getContent().stream().map(this::toDto).collect(Collectors.toList());
         Page<PaymentListDto> dtoPage = new PageImpl<>(dtos, pageable, page.getTotalElements());
         return ResponseEntity.ok(dtoPage);
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<Payment> update(@PathVariable String id, @RequestBody Payment payment) {
+    public ResponseEntity<PaymentListDto> update(@PathVariable String id, @RequestBody Payment payment) {
         Payment updated = paymentService.update(id, payment);
-        return ResponseEntity.ok(updated);
+        return ResponseEntity.ok(toDto(updated));
     }
 
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> delete(@PathVariable String id) {
         paymentService.delete(id);
         return ResponseEntity.noContent().build();
+    }
+
+    private PaymentListDto toDto(Payment p) {
+        String orderId = (p.getOrder() == null) ? null : p.getOrder().getOrderId();
+        return new PaymentListDto(p.getPaymentId(), orderId, p.getAmount(), p.getPaymentMethod(), p.getStatus(), p.getPaidAt(), p.getCreatedAt());
     }
 }

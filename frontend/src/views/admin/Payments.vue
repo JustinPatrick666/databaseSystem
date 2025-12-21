@@ -52,7 +52,7 @@ export default {
           orderId: p.orderId || (p.order && (p.order.orderId || p.order.id)) || '',
           amount: p.amount,
           status: p.status,
-          payer: p.payerUsername || (p.user && (p.user.username || p.user.name)) || '',
+          payer: p.payerUsername || (p.username && (p.user.username || p.user.name)) || '',
           _rawUserId: (p.user && (p.user.userId || p.user.id)) || p.userId || p.payerId || null
         }))
 
