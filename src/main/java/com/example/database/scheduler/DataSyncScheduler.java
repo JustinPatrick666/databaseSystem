@@ -247,18 +247,21 @@ public class DataSyncScheduler {
             if (mu!=null && ou!=null && (valuesDiffer(mu.getUsername(), ou.getUsername()) || valuesDiffer(mu.getEmail(), ou.getEmail()) || valuesDiffer(mu.getPhone(), ou.getPhone()))) valuesDiffer = true;
             if (mu!=null && su!=null && (valuesDiffer(mu.getUsername(), su.getUsername()) || valuesDiffer(mu.getEmail(), su.getEmail()) || valuesDiffer(mu.getPhone(), su.getPhone()))) valuesDiffer = true;
             if (ou!=null && su!=null && (valuesDiffer(ou.getUsername(), su.getUsername()) || valuesDiffer(ou.getEmail(), su.getEmail()) || valuesDiffer(ou.getPhone(), su.getPhone()))) valuesDiffer = true;
-            if (lastCompletedAt != null && changedCount >= 2 && valuesDiffer) {
+            // Send conflict email only when all three sources present and pairwise different
+            if (lastCompletedAt != null) {
                 Map<String,Object> mm = new HashMap<>();
                 mm.put("username", mu==null?null:mu.getUsername()); mm.put("email", mu==null?null:mu.getEmail()); mm.put("phone", mu==null?null:mu.getPhone());
                 Map<String,Object> oo = new HashMap<>();
                 oo.put("username", ou==null?null:ou.getUsername()); oo.put("email", ou==null?null:ou.getEmail()); oo.put("phone", ou==null?null:ou.getPhone());
                 Map<String,Object> ss = new HashMap<>();
                 ss.put("username", su==null?null:su.getUsername()); ss.put("email", su==null?null:su.getEmail()); ss.put("phone", su==null?null:su.getPhone());
-                Map<String,Object> chosen = new HashMap<>();
-                chosen.put("username", latest.getUsername()); chosen.put("email", latest.getEmail()); chosen.put("phone", latest.getPhone());
-                String body = buildDiffText("User", id, mm, oo, ss, chosen);
-                emailService.sendConflictAlert("Data conflict detected: User " + id, body, conflictNotifyAddress);
-                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "User", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                if (allThreeDifferent(mm, oo, ss)) {
+                    Map<String,Object> chosen = new HashMap<>();
+                    chosen.put("username", latest.getUsername()); chosen.put("email", latest.getEmail()); chosen.put("phone", latest.getPhone());
+                    String body = buildDiffText("User", id, mm, oo, ss, chosen);
+                    emailService.sendConflictAlert("Data conflict detected: User " + id, body, conflictNotifyAddress);
+                    recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "User", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                }
             }
         }
     }
@@ -312,14 +315,16 @@ public class DataSyncScheduler {
             boolean valDiff = (mp!=null && op!=null && (valuesDiffer(mp.getProductName(), op.getProductName()) || valuesDiffer(mp.getPrice(), op.getPrice()) || valuesDiffer(mp.getCategory(), op.getCategory())))
                     || (mp!=null && sp!=null && (valuesDiffer(mp.getProductName(), sp.getProductName()) || valuesDiffer(mp.getPrice(), sp.getPrice()) || valuesDiffer(mp.getCategory(), sp.getCategory())))
                     || (op!=null && sp!=null && (valuesDiffer(op.getProductName(), sp.getProductName()) || valuesDiffer(op.getPrice(), sp.getPrice()) || valuesDiffer(op.getCategory(), sp.getCategory())));
-            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+            if (lastCompletedAt != null) {
                 Map<String,Object> mm = new HashMap<>(); mm.put("name", mp==null?null:mp.getProductName()); mm.put("price", mp==null?null:mp.getPrice()); mm.put("category", mp==null?null:mp.getCategory());
                 Map<String,Object> oo = new HashMap<>(); oo.put("name", op==null?null:op.getProductName()); oo.put("price", op==null?null:op.getPrice()); oo.put("category", op==null?null:op.getCategory());
                 Map<String,Object> ss = new HashMap<>(); ss.put("name", sp==null?null:sp.getProductName()); ss.put("price", sp==null?null:sp.getPrice()); ss.put("category", sp==null?null:sp.getCategory());
-                Map<String,Object> chosen = new HashMap<>(); chosen.put("name", latest.getProductName()); chosen.put("price", latest.getPrice()); chosen.put("category", latest.getCategory());
-                String body = buildDiffText("Product", id, mm, oo, ss, chosen);
-                emailService.sendConflictAlert("Data conflict detected: Product " + id, body, conflictNotifyAddress);
-                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Product", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                if (allThreeDifferent(mm, oo, ss)) {
+                    Map<String,Object> chosen = new HashMap<>(); chosen.put("name", latest.getProductName()); chosen.put("price", latest.getPrice()); chosen.put("category", latest.getCategory());
+                    String body = buildDiffText("Product", id, mm, oo, ss, chosen);
+                    emailService.sendConflictAlert("Data conflict detected: Product " + id, body, conflictNotifyAddress);
+                    recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Product", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                }
             }
         }
     }
@@ -366,14 +371,16 @@ public class DataSyncScheduler {
             if (wasUpdatedSince(oi==null?null:oi.getLastUpdated())) changedCount++;
             if (wasUpdatedSince(si==null?null:si.getLastUpdated())) changedCount++;
             boolean valDiff = (mi!=null && oi!=null && valuesDiffer(mi.getStockQuantity(), oi.getStockQuantity())) || (mi!=null && si!=null && valuesDiffer(mi.getStockQuantity(), si.getStockQuantity())) || (oi!=null && si!=null && valuesDiffer(oi.getStockQuantity(), si.getStockQuantity()));
-            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+            if (lastCompletedAt != null) {
                 Map<String,Object> mm = new HashMap<>(); mm.put("stockQuantity", mi==null?null:mi.getStockQuantity());
                 Map<String,Object> oo = new HashMap<>(); oo.put("stockQuantity", oi==null?null:oi.getStockQuantity());
                 Map<String,Object> ss = new HashMap<>(); ss.put("stockQuantity", si==null?null:si.getStockQuantity());
-                Map<String,Object> chosen = new HashMap<>(); chosen.put("stockQuantity", latest.getStockQuantity());
-                String body = buildDiffText("Inventory", id, mm, oo, ss, chosen);
-                emailService.sendConflictAlert("Data conflict detected: Inventory " + id, body, conflictNotifyAddress);
-                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Inventory", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                if (allThreeDifferent(mm, oo, ss)) {
+                    Map<String,Object> chosen = new HashMap<>(); chosen.put("stockQuantity", latest.getStockQuantity());
+                    String body = buildDiffText("Inventory", id, mm, oo, ss, chosen);
+                    emailService.sendConflictAlert("Data conflict detected: Inventory " + id, body, conflictNotifyAddress);
+                    recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Inventory", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                }
             }
         }
     }
@@ -441,14 +448,16 @@ public class DataSyncScheduler {
             boolean valDiff = (mo!=null && oo!=null && (valuesDiffer(mo.getTotalAmount(), oo.getTotalAmount()) || valuesDiffer(mo.getStatus(), oo.getStatus())))
                     || (mo!=null && so!=null && (valuesDiffer(mo.getTotalAmount(), so.getTotalAmount()) || valuesDiffer(mo.getStatus(), so.getStatus())))
                     || (oo!=null && so!=null && (valuesDiffer(oo.getTotalAmount(), so.getTotalAmount()) || valuesDiffer(oo.getStatus(), so.getStatus())));
-            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+            if (lastCompletedAt != null) {
                 Map<String,Object> mm = new HashMap<>(); mm.put("totalAmount", mo==null?null:mo.getTotalAmount()); mm.put("status", mo==null?null:mo.getStatus());
                 Map<String,Object> ooMap = new HashMap<>(); ooMap.put("totalAmount", oo==null?null:oo.getTotalAmount()); ooMap.put("status", oo==null?null:oo.getStatus());
                 Map<String,Object> ss = new HashMap<>(); ss.put("totalAmount", so==null?null:so.getTotalAmount()); ss.put("status", so==null?null:so.getStatus());
-                Map<String,Object> chosen = new HashMap<>(); chosen.put("totalAmount", latest.getTotalAmount()); chosen.put("status", latest.getStatus());
-                String body = buildDiffText("Order", id, mm, ooMap, ss, chosen);
-                emailService.sendConflictAlert("Data conflict detected: Order " + id, body, conflictNotifyAddress);
-                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Order", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                if (allThreeDifferent(mm, ooMap, ss)) {
+                    Map<String,Object> chosen = new HashMap<>(); chosen.put("totalAmount", latest.getTotalAmount()); chosen.put("status", latest.getStatus());
+                    String body = buildDiffText("Order", id, mm, ooMap, ss, chosen);
+                    emailService.sendConflictAlert("Data conflict detected: Order " + id, body, conflictNotifyAddress);
+                    recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Order", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                }
             }
         }
     }
@@ -500,14 +509,16 @@ public class DataSyncScheduler {
             boolean valDiff = (mp!=null && op!=null && (valuesDiffer(mp.getAmount(), op.getAmount()) || valuesDiffer(mp.getStatus(), op.getStatus())))
                     || (mp!=null && sp!=null && (valuesDiffer(mp.getAmount(), sp.getAmount()) || valuesDiffer(mp.getStatus(), sp.getStatus())))
                     || (op!=null && sp!=null && (valuesDiffer(op.getAmount(), sp.getAmount()) || valuesDiffer(op.getStatus(), sp.getStatus())));
-            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+            if (lastCompletedAt != null) {
                 Map<String,Object> mm = new HashMap<>(); mm.put("amount", mp==null?null:mp.getAmount()); mm.put("status", mp==null?null:mp.getStatus());
                 Map<String,Object> oo = new HashMap<>(); oo.put("amount", op==null?null:op.getAmount()); oo.put("status", op==null?null:op.getStatus());
                 Map<String,Object> ss = new HashMap<>(); ss.put("amount", sp==null?null:sp.getAmount()); ss.put("status", sp==null?null:sp.getStatus());
-                Map<String,Object> chosen = new HashMap<>(); chosen.put("amount", latest.getAmount()); chosen.put("status", latest.getStatus());
-                String body = buildDiffText("Payment", id, mm, oo, ss, chosen);
-                emailService.sendConflictAlert("Data conflict detected: Payment " + id, body, conflictNotifyAddress);
-                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Payment", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                if (allThreeDifferent(mm, oo, ss)) {
+                    Map<String,Object> chosen = new HashMap<>(); chosen.put("amount", latest.getAmount()); chosen.put("status", latest.getStatus());
+                    String body = buildDiffText("Payment", id, mm, oo, ss, chosen);
+                    emailService.sendConflictAlert("Data conflict detected: Payment " + id, body, conflictNotifyAddress);
+                    recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Payment", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+                }
             }
         }
     }
@@ -1169,6 +1180,15 @@ public class DataSyncScheduler {
             }
         } catch (Throwable ignore) {}
         return !a.equals(b);
+    }
+
+    /**
+     * Return true if all three provided maps are non-null and pairwise different (no two are equal).
+     * Used for stricter conflict detection: only treat as conflict when all three DB values disagree.
+     */
+    private boolean allThreeDifferent(Map<String, Object> a, Map<String, Object> b, Map<String, Object> c) {
+        if (a == null || b == null || c == null) return false;
+        return !a.equals(b) && !a.equals(c) && !b.equals(c);
     }
 
     // --- New: Sync to SqlServer ---
