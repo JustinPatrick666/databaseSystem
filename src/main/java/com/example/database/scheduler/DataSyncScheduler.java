@@ -266,20 +266,6 @@ public class DataSyncScheduler {
         }
     }
 
-    private User pickLatestUser(User a, User b, User c) {
-        User latest = null; LocalDateTime t = null;
-        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
-        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
-        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
-        // if timestamps all null, prefer MySQL if present, then Oracle, then SqlServer
-        if (latest == null) {
-            if (a != null) return a;
-            if (b != null) return b;
-            return c;
-        }
-        return latest;
-    }
-
     // PRODUCTS
     private void syncProductsByTimestamp() {
         List<Product> mysql = mySqlProductRepository.findAll();
@@ -329,15 +315,6 @@ public class DataSyncScheduler {
         }
     }
 
-    private Product pickLatestProduct(Product a, Product b, Product c) {
-        Product latest = null; LocalDateTime t = null;
-        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
-        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
-        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
-        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
-        return latest;
-    }
-
     // INVENTORY (uses lastUpdated)
     private void syncInventoriesByTimestamp() {
         List<Inventory> mysql = mySqlInventoryRepository.findAll();
@@ -383,15 +360,6 @@ public class DataSyncScheduler {
                 }
             }
         }
-    }
-
-    private Inventory pickLatestInventory(Inventory a, Inventory b, Inventory c) {
-        Inventory latest = null; LocalDateTime t = null;
-        if (a != null && a.getLastUpdated() != null) { latest = a; t = a.getLastUpdated(); }
-        if (b != null && b.getLastUpdated() != null && (t == null || b.getLastUpdated().isAfter(t))) { latest = b; t = b.getLastUpdated(); }
-        if (c != null && c.getLastUpdated() != null && (t == null || c.getLastUpdated().isAfter(t))) { latest = c; t = c.getLastUpdated(); }
-        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
-        return latest;
     }
 
     // ORDERS (use order.updatedAt as authority; also sync associated order items/payments via existing upsert routines)
@@ -462,15 +430,6 @@ public class DataSyncScheduler {
         }
     }
 
-    private Order pickLatestOrder(Order a, Order b, Order c) {
-        Order latest = null; LocalDateTime t = null;
-        if (a != null && a.getUpdatedAt() != null) { latest = a; t = a.getUpdatedAt(); }
-        if (b != null && b.getUpdatedAt() != null && (t == null || b.getUpdatedAt().isAfter(t))) { latest = b; t = b.getUpdatedAt(); }
-        if (c != null && c.getUpdatedAt() != null && (t == null || c.getUpdatedAt().isAfter(t))) { latest = c; t = c.getUpdatedAt(); }
-        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
-        return latest;
-    }
-
     // PAYMENTS (use createdAt/payedAt; prefer paidAt if present)
     private void syncPaymentsByTimestamp() {
         List<Payment> mysql = mySqlPaymentRepository.findAll();
@@ -521,19 +480,6 @@ public class DataSyncScheduler {
                 }
             }
         }
-    }
-
-    private Payment pickLatestPayment(Payment a, Payment b, Payment c) {
-        Payment latest = null; LocalDateTime t = null;
-        LocalDateTime ta, tb, tc;
-        ta = (a == null) ? null : (a.getPaidAt() != null ? a.getPaidAt() : a.getCreatedAt());
-        tb = (b == null) ? null : (b.getPaidAt() != null ? b.getPaidAt() : b.getCreatedAt());
-        tc = (c == null) ? null : (c.getPaidAt() != null ? c.getPaidAt() : c.getCreatedAt());
-        if (ta != null) { latest = a; t = ta; }
-        if (tb != null && (t == null || tb.isAfter(t))) { latest = b; t = tb; }
-        if (tc != null && (t == null || tc.isAfter(t))) { latest = c; t = tc; }
-        if (latest == null) { if (a != null) return a; if (b != null) return b; return c; }
-        return latest;
     }
 
     // IDSEQUENCE: pick highest nextVal
@@ -1165,7 +1111,8 @@ public class DataSyncScheduler {
 
     private boolean wasUpdatedSince(LocalDateTime ts) {
         if (ts == null || lastCompletedAt == null) return false;
-        LocalDateTime last = LocalDateTime.ofInstant(lastCompletedAt, ZoneId.systemDefault());
+        // Compare in Beijing time to avoid timezone drift between DBs
+        LocalDateTime last = LocalDateTime.ofInstant(lastCompletedAt, ZoneId.of("Asia/Shanghai"));
         return ts.isAfter(last);
     }
 
@@ -1191,7 +1138,54 @@ public class DataSyncScheduler {
         return !a.equals(b) && !a.equals(c) && !b.equals(c);
     }
 
-    // --- New: Sync to SqlServer ---
+    // Helper to convert a LocalDateTime (assumed in DB local time) to Instant using Beijing timezone
+    private Instant toBeijingInstant(LocalDateTime ldt) {
+        if (ldt == null) return null;
+        return ldt.atZone(ZoneId.of("Asia/Shanghai")).toInstant();
+    }
+
+    // Helper to pick latest entity by their LocalDateTime timestamp using Beijing time for comparison
+    private <T> T pickLatestByTime(T a, LocalDateTime ta, T b, LocalDateTime tb, T c, LocalDateTime tc) {
+        Instant ia = toBeijingInstant(ta);
+        Instant ib = toBeijingInstant(tb);
+        Instant ic = toBeijingInstant(tc);
+        T latest = null; Instant latestInstant = null;
+        if (ia != null) { latest = a; latestInstant = ia; }
+        if (ib != null && (latestInstant == null || ib.isAfter(latestInstant))) { latest = b; latestInstant = ib; }
+        if (ic != null && (latestInstant == null || ic.isAfter(latestInstant))) { latest = c; latestInstant = ic; }
+        if (latest == null) {
+            // fallback order: a, b, c
+            if (a != null) return a;
+            if (b != null) return b;
+            return c;
+        }
+        return latest;
+    }
+
+    private User pickLatestUser(User a, User b, User c) {
+        return pickLatestByTime(a, a==null?null:a.getUpdatedAt(), b, b==null?null:b.getUpdatedAt(), c, c==null?null:c.getUpdatedAt());
+    }
+
+    private Product pickLatestProduct(Product a, Product b, Product c) {
+        return pickLatestByTime(a, a==null?null:a.getUpdatedAt(), b, b==null?null:b.getUpdatedAt(), c, c==null?null:c.getUpdatedAt());
+    }
+
+    private Inventory pickLatestInventory(Inventory a, Inventory b, Inventory c) {
+        return pickLatestByTime(a, a==null?null:a.getLastUpdated(), b, b==null?null:b.getLastUpdated(), c, c==null?null:c.getLastUpdated());
+    }
+
+    private Order pickLatestOrder(Order a, Order b, Order c) {
+        return pickLatestByTime(a, a==null?null:a.getUpdatedAt(), b, b==null?null:b.getUpdatedAt(), c, c==null?null:c.getUpdatedAt());
+    }
+
+    private Payment pickLatestPayment(Payment a, Payment b, Payment c) {
+        LocalDateTime ta = (a == null) ? null : (a.getPaidAt() != null ? a.getPaidAt() : a.getCreatedAt());
+        LocalDateTime tb = (b == null) ? null : (b.getPaidAt() != null ? b.getPaidAt() : b.getCreatedAt());
+        LocalDateTime tc = (c == null) ? null : (c.getPaidAt() != null ? c.getPaidAt() : c.getCreatedAt());
+        return pickLatestByTime(a, ta, b, tb, c, tc);
+    }
+
+    // --- New: Sync to SqlServer (upsert target using SQL Server repositories) ---
     @SuppressWarnings("unchecked")
     public void syncToSqlServer(List<?> data, String entityName) {
         final List<?> payload = (data == null) ? List.of() : data;
