@@ -4,6 +4,7 @@ import com.example.database.service.EmailService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Service;
@@ -15,6 +16,9 @@ public class EmailServiceImpl implements EmailService {
     @Autowired(required = false)
     private JavaMailSender mailSender; // optional - if not configured we will log instead
 
+    @Value("${spring.mail.from:}")
+    private String mailFrom;
+
     @Override
     public void sendConflictAlert(String subject, String body, String to) {
         if (mailSender == null) {
@@ -25,6 +29,7 @@ public class EmailServiceImpl implements EmailService {
         try {
             SimpleMailMessage msg = new SimpleMailMessage();
             msg.setTo(to);
+            if (mailFrom != null && !mailFrom.isBlank()) msg.setFrom(mailFrom);
             msg.setSubject(subject);
             msg.setText(body);
             // from address will come from mail properties

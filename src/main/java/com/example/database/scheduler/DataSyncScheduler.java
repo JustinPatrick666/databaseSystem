@@ -1123,12 +1123,12 @@ public class DataSyncScheduler {
 
     private String buildDiffText(String entityName, String id, Map<String,Object> mysqlMap, Map<String,Object> oracleMap, Map<String,Object> sqlMap, Map<String,Object> chosen) {
         StringBuilder sb = new StringBuilder();
-        sb.append("Conflict detected for ").append(entityName).append(" id=").append(id).append("\n\n");
+        sb.append("为 ").append(entityName).append(" id=").append(id).append("检测到冲突\n\n");
         sb.append("MySQL:\n"); if (mysqlMap!=null) mysqlMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
         sb.append("\nOracle:\n"); if (oracleMap!=null) oracleMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
         sb.append("\nSqlServer:\n"); if (sqlMap!=null) sqlMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
-        sb.append("\nChosen (applied):\n"); if (chosen!=null) chosen.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
-        sb.append("\nPlease review and resolve the conflict in admin UI.");
+        sb.append("\n已自动为您选择最新修改:\n"); if (chosen!=null) chosen.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        sb.append("\n请及时检查并解决数据库中的冲突.");
         return sb.toString();
     }
 
