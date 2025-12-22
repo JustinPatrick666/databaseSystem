@@ -32,7 +32,13 @@ async function authFetch(path, options = {}) {
     throw err
   }
 
-  return text ? JSON.parse(text) : null
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch (e) {
+    // not JSON, return raw text (some endpoints return plain text)
+    return text
+  }
 }
 
 export async function login({ username, password }) {
@@ -193,19 +199,40 @@ export async function updatePayment(id, body) { return authFetch(`http://localho
 export async function deletePayment(id) { return authFetch(`http://localhost:8080/api/mysql/payments/${id}`, { method: 'DELETE' }) }
 
 // Data sync admin APIs
-export async function triggerSync() { return authFetch('http://localhost:8080/api/admin/sync/trigger', { method: 'POST' }) }
-export async function getSyncStatus() { return authFetch('http://localhost:8080/api/admin/sync/status', { method: 'GET' }) }
+export async function triggerSync() { return authFetch('http://localhost:8080/admin/sync/trigger', { method: 'POST' }) }
+export async function getSyncStatus() { return authFetch('http://localhost:8080/admin/sync/status', { method: 'GET' }) }
 export async function setSyncCleanup(enabled) {
-  const url = new URL('http://localhost:8080/api/admin/sync/cleanup')
+  const url = new URL('http://localhost:8080/admin/sync/cleanup')
   url.searchParams.set('enabled', enabled ? 'true' : 'false')
   return authFetch(url.toString(), { method: 'POST' })
 }
 export async function getSyncAudit(params = {}) {
-  const base = 'http://localhost:8080/api/admin/sync/audit'
+  const base = 'http://localhost:8080/admin/sync/audit'
   const url = new URL(base)
   if (params.page !== undefined) url.searchParams.set('page', params.page)
   if (params.size !== undefined) url.searchParams.set('size', params.size)
   return authFetch(url.toString(), { method: 'GET' })
+}
+
+// Sync events (recent events with pagination)
+export async function getSyncEvents(params = {}) {
+  const base = 'http://localhost:8080/admin/sync/events'
+  const url = new URL(base)
+  if (params.page !== undefined) url.searchParams.set('page', params.page)
+  if (params.size !== undefined) url.searchParams.set('size', params.size)
+  return authFetch(url.toString(), { method: 'GET' })
+}
+
+// Get all buffered events (no pagination)
+export async function getAllSyncEvents() {
+  const url = 'http://localhost:8080/admin/sync/events/all'
+  return authFetch(url, { method: 'GET' })
+}
+
+// Acknowledge an event by id
+export async function ackSyncEvent(id) {
+  const url = `http://localhost:8080/admin/sync/events/${id}/ack`
+  return authFetch(url, { method: 'POST' })
 }
 
 // SQL Console (admin) execute

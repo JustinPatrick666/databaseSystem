@@ -37,6 +37,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/auth/**").permitAll()
                         // 临时允许 /api/admin/sync 公开用于调试（生产环境请移除）
                         .requestMatchers("/api/admin/sync").permitAll()
+                        .requestMatchers("/admin/sync/**").permitAll()
                         .requestMatchers("/api/admin/email").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().denyAll()

@@ -116,6 +116,26 @@ public class DataSyncScheduler {
         }
     }
 
+    /** Acknowledge an event by id in the in-memory buffer. Returns true if found and acknowledged. */
+    public boolean acknowledgeEvent(String eventId) {
+        synchronized (eventsLock) {
+            for (SyncEvent e : recentEvents) {
+                if (e.getId() != null && e.getId().equals(eventId)) {
+                    e.setAcknowledged(true);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Convenience: list recent events without pagination (capped). */
+    public List<SyncEvent> listAllRecentEvents() {
+        synchronized (eventsLock) {
+            return new ArrayList<>(recentEvents);
+        }
+    }
+
     // Run a cleanup action only if cleanupEnabled is true
     private void runCleanup(Runnable cleanupTask, String desc) {
         if (!cleanupEnabled) {
