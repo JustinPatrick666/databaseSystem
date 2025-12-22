@@ -5,6 +5,7 @@ import com.example.database.entity.*;
 import com.example.database.repository.mysql.*;
 import com.example.database.repository.oracle.*;
 import com.example.database.repository.sqlserver.*;
+import com.example.database.service.EmailService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -14,14 +15,22 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 @Component
+@SuppressWarnings({"unused","unchecked","rawtypes"}) // many helper methods are invoked dynamically or kept for future use; suppress analyzer noise
 public class DataSyncScheduler {
 
     private static final Logger logger = LoggerFactory.getLogger(DataSyncScheduler.class);
+
+    @Autowired
+    private EmailService emailService;
+
+    @Value("${datasync.conflict.notify:1748486943@qq.com}")
+    private String conflictNotifyAddress;
 
     // Thread pool for non-blocking remote saves with timeout
     private static final ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -82,6 +91,8 @@ public class DataSyncScheduler {
 
     // last run metadata
     private volatile Instant lastRunAt;
+    // last completed (successful) run time - used to detect changes since previous successful run
+    private volatile Instant lastCompletedAt;
     private volatile String lastRunStatus = "IDLE";
 
     // in-memory audit buffer (most recent events first)
@@ -123,6 +134,7 @@ public class DataSyncScheduler {
 
     @Scheduled(fixedRate = 60000) // 每60秒执行一次
     public void syncDataFromMySql() {
+        // mark run start time and use lastCompletedAt to detect changes since previous successful run
         lastRunAt = Instant.now();
         lastRunStatus = "RUNNING";
         logger.info("Starting data synchronization (timestamp-based merge) among databases...");
@@ -137,6 +149,8 @@ public class DataSyncScheduler {
             syncIdSequencesByTimestamp();
 
             lastRunStatus = "SUCCEEDED";
+            // on success, update lastCompletedAt so next run can detect changes since now
+            lastCompletedAt = lastRunAt;
         } catch (Exception e) {
             logger.error("Unexpected error in syncDataFromMySql", e);
             lastRunStatus = "FAILED: " + e.getMessage();
@@ -204,6 +218,28 @@ public class DataSyncScheduler {
                 syncToMySql(List.of(su), "Users");
                 syncToOracle(List.of(su), "Users");
             }
+            // detect conflict: at least two sources were updated since lastCompletedAt and values differ
+            int changedCount = 0;
+            if (wasUpdatedSince(mu==null?null:mu.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(ou==null?null:ou.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(su==null?null:su.getUpdatedAt())) changedCount++;
+            boolean valuesDiffer = false;
+            if (mu!=null && ou!=null && (valuesDiffer(mu.getUsername(), ou.getUsername()) || valuesDiffer(mu.getEmail(), ou.getEmail()) || valuesDiffer(mu.getPhone(), ou.getPhone()))) valuesDiffer = true;
+            if (mu!=null && su!=null && (valuesDiffer(mu.getUsername(), su.getUsername()) || valuesDiffer(mu.getEmail(), su.getEmail()) || valuesDiffer(mu.getPhone(), su.getPhone()))) valuesDiffer = true;
+            if (ou!=null && su!=null && (valuesDiffer(ou.getUsername(), su.getUsername()) || valuesDiffer(ou.getEmail(), su.getEmail()) || valuesDiffer(ou.getPhone(), su.getPhone()))) valuesDiffer = true;
+            if (lastCompletedAt != null && changedCount >= 2 && valuesDiffer) {
+                Map<String,Object> mm = new HashMap<>();
+                mm.put("username", mu==null?null:mu.getUsername()); mm.put("email", mu==null?null:mu.getEmail()); mm.put("phone", mu==null?null:mu.getPhone());
+                Map<String,Object> oo = new HashMap<>();
+                oo.put("username", ou==null?null:ou.getUsername()); oo.put("email", ou==null?null:ou.getEmail()); oo.put("phone", ou==null?null:ou.getPhone());
+                Map<String,Object> ss = new HashMap<>();
+                ss.put("username", su==null?null:su.getUsername()); ss.put("email", su==null?null:su.getEmail()); ss.put("phone", su==null?null:su.getPhone());
+                Map<String,Object> chosen = new HashMap<>();
+                chosen.put("username", latest.getUsername()); chosen.put("email", latest.getEmail()); chosen.put("phone", latest.getPhone());
+                String body = buildDiffText("User", id, mm, oo, ss, chosen);
+                emailService.sendConflictAlert("Data conflict detected: User " + id, body, conflictNotifyAddress);
+                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "User", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+            }
         }
     }
 
@@ -249,6 +285,22 @@ public class DataSyncScheduler {
                 syncToMySql(List.of(sp), "Products");
                 syncToOracle(List.of(sp), "Products");
             }
+            int changedCount = 0;
+            if (wasUpdatedSince(mp==null?null:mp.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(op==null?null:op.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(sp==null?null:sp.getUpdatedAt())) changedCount++;
+            boolean valDiff = (mp!=null && op!=null && (valuesDiffer(mp.getProductName(), op.getProductName()) || valuesDiffer(mp.getPrice(), op.getPrice()) || valuesDiffer(mp.getCategory(), op.getCategory())))
+                    || (mp!=null && sp!=null && (valuesDiffer(mp.getProductName(), sp.getProductName()) || valuesDiffer(mp.getPrice(), sp.getPrice()) || valuesDiffer(mp.getCategory(), sp.getCategory())))
+                    || (op!=null && sp!=null && (valuesDiffer(op.getProductName(), sp.getProductName()) || valuesDiffer(op.getPrice(), sp.getPrice()) || valuesDiffer(op.getCategory(), sp.getCategory())));
+            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+                Map<String,Object> mm = new HashMap<>(); mm.put("name", mp==null?null:mp.getProductName()); mm.put("price", mp==null?null:mp.getPrice()); mm.put("category", mp==null?null:mp.getCategory());
+                Map<String,Object> oo = new HashMap<>(); oo.put("name", op==null?null:op.getProductName()); oo.put("price", op==null?null:op.getPrice()); oo.put("category", op==null?null:op.getCategory());
+                Map<String,Object> ss = new HashMap<>(); ss.put("name", sp==null?null:sp.getProductName()); ss.put("price", sp==null?null:sp.getPrice()); ss.put("category", sp==null?null:sp.getCategory());
+                Map<String,Object> chosen = new HashMap<>(); chosen.put("name", latest.getProductName()); chosen.put("price", latest.getPrice()); chosen.put("category", latest.getCategory());
+                String body = buildDiffText("Product", id, mm, oo, ss, chosen);
+                emailService.sendConflictAlert("Data conflict detected: Product " + id, body, conflictNotifyAddress);
+                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Product", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+            }
         }
     }
 
@@ -288,6 +340,20 @@ public class DataSyncScheduler {
             } else {
                 syncToMySql(List.of(si), "Inventories");
                 syncToOracle(List.of(si), "Inventories");
+            }
+            int changedCount = 0;
+            if (wasUpdatedSince(mi==null?null:mi.getLastUpdated())) changedCount++;
+            if (wasUpdatedSince(oi==null?null:oi.getLastUpdated())) changedCount++;
+            if (wasUpdatedSince(si==null?null:si.getLastUpdated())) changedCount++;
+            boolean valDiff = (mi!=null && oi!=null && valuesDiffer(mi.getStockQuantity(), oi.getStockQuantity())) || (mi!=null && si!=null && valuesDiffer(mi.getStockQuantity(), si.getStockQuantity())) || (oi!=null && si!=null && valuesDiffer(oi.getStockQuantity(), si.getStockQuantity()));
+            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+                Map<String,Object> mm = new HashMap<>(); mm.put("stockQuantity", mi==null?null:mi.getStockQuantity());
+                Map<String,Object> oo = new HashMap<>(); oo.put("stockQuantity", oi==null?null:oi.getStockQuantity());
+                Map<String,Object> ss = new HashMap<>(); ss.put("stockQuantity", si==null?null:si.getStockQuantity());
+                Map<String,Object> chosen = new HashMap<>(); chosen.put("stockQuantity", latest.getStockQuantity());
+                String body = buildDiffText("Inventory", id, mm, oo, ss, chosen);
+                emailService.sendConflictAlert("Data conflict detected: Inventory " + id, body, conflictNotifyAddress);
+                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Inventory", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
             }
         }
     }
@@ -348,6 +414,22 @@ public class DataSyncScheduler {
                 syncToMySql(pays, "Payments");
                 syncToOracle(pays, "Payments");
             }
+            int changedCount = 0;
+            if (wasUpdatedSince(mo==null?null:mo.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(oo==null?null:oo.getUpdatedAt())) changedCount++;
+            if (wasUpdatedSince(so==null?null:so.getUpdatedAt())) changedCount++;
+            boolean valDiff = (mo!=null && oo!=null && (valuesDiffer(mo.getTotalAmount(), oo.getTotalAmount()) || valuesDiffer(mo.getStatus(), oo.getStatus())))
+                    || (mo!=null && so!=null && (valuesDiffer(mo.getTotalAmount(), so.getTotalAmount()) || valuesDiffer(mo.getStatus(), so.getStatus())))
+                    || (oo!=null && so!=null && (valuesDiffer(oo.getTotalAmount(), so.getTotalAmount()) || valuesDiffer(oo.getStatus(), so.getStatus())));
+            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+                Map<String,Object> mm = new HashMap<>(); mm.put("totalAmount", mo==null?null:mo.getTotalAmount()); mm.put("status", mo==null?null:mo.getStatus());
+                Map<String,Object> ooMap = new HashMap<>(); ooMap.put("totalAmount", oo==null?null:oo.getTotalAmount()); ooMap.put("status", oo==null?null:oo.getStatus());
+                Map<String,Object> ss = new HashMap<>(); ss.put("totalAmount", so==null?null:so.getTotalAmount()); ss.put("status", so==null?null:so.getStatus());
+                Map<String,Object> chosen = new HashMap<>(); chosen.put("totalAmount", latest.getTotalAmount()); chosen.put("status", latest.getStatus());
+                String body = buildDiffText("Order", id, mm, ooMap, ss, chosen);
+                emailService.sendConflictAlert("Data conflict detected: Order " + id, body, conflictNotifyAddress);
+                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Order", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
+            }
         }
     }
 
@@ -387,6 +469,25 @@ public class DataSyncScheduler {
             } else {
                 syncToMySql(List.of(sp), "Payments");
                 syncToOracle(List.of(sp), "Payments");
+            }
+            int changedCount = 0;
+            LocalDateTime mt = (mp==null)?null:(mp.getPaidAt()!=null?mp.getPaidAt():mp.getCreatedAt());
+            LocalDateTime ot = (op==null)?null:(op.getPaidAt()!=null?op.getPaidAt():op.getCreatedAt());
+            LocalDateTime st = (sp==null)?null:(sp.getPaidAt()!=null?sp.getPaidAt():sp.getCreatedAt());
+            if (wasUpdatedSince(mt)) changedCount++;
+            if (wasUpdatedSince(ot)) changedCount++;
+            if (wasUpdatedSince(st)) changedCount++;
+            boolean valDiff = (mp!=null && op!=null && (valuesDiffer(mp.getAmount(), op.getAmount()) || valuesDiffer(mp.getStatus(), op.getStatus())))
+                    || (mp!=null && sp!=null && (valuesDiffer(mp.getAmount(), sp.getAmount()) || valuesDiffer(mp.getStatus(), sp.getStatus())))
+                    || (op!=null && sp!=null && (valuesDiffer(op.getAmount(), sp.getAmount()) || valuesDiffer(op.getStatus(), sp.getStatus())));
+            if (lastCompletedAt != null && changedCount >= 2 && valDiff) {
+                Map<String,Object> mm = new HashMap<>(); mm.put("amount", mp==null?null:mp.getAmount()); mm.put("status", mp==null?null:mp.getStatus());
+                Map<String,Object> oo = new HashMap<>(); oo.put("amount", op==null?null:op.getAmount()); oo.put("status", op==null?null:op.getStatus());
+                Map<String,Object> ss = new HashMap<>(); ss.put("amount", sp==null?null:sp.getAmount()); ss.put("status", sp==null?null:sp.getStatus());
+                Map<String,Object> chosen = new HashMap<>(); chosen.put("amount", latest.getAmount()); chosen.put("status", latest.getStatus());
+                String body = buildDiffText("Payment", id, mm, oo, ss, chosen);
+                emailService.sendConflictAlert("Data conflict detected: Payment " + id, body, conflictNotifyAddress);
+                recordEvent(new SyncEvent(Instant.now(), "SYNC", "ALL", "Payment", "CONFLICT_EMAIL_SENT", 1, "email_sent"));
             }
         }
     }
@@ -1020,7 +1121,37 @@ public class DataSyncScheduler {
         }
     }
 
-    // --- New: Sync to SqlServer (upsert target using SqlServer repositories) ---
+    private String buildDiffText(String entityName, String id, Map<String,Object> mysqlMap, Map<String,Object> oracleMap, Map<String,Object> sqlMap, Map<String,Object> chosen) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Conflict detected for ").append(entityName).append(" id=").append(id).append("\n\n");
+        sb.append("MySQL:\n"); if (mysqlMap!=null) mysqlMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        sb.append("\nOracle:\n"); if (oracleMap!=null) oracleMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        sb.append("\nSqlServer:\n"); if (sqlMap!=null) sqlMap.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        sb.append("\nChosen (applied):\n"); if (chosen!=null) chosen.forEach((k,v)-> sb.append("  ").append(k).append(": ").append(v).append("\n"));
+        sb.append("\nPlease review and resolve the conflict in admin UI.");
+        return sb.toString();
+    }
+
+    private boolean wasUpdatedSince(LocalDateTime ts) {
+        if (ts == null || lastCompletedAt == null) return false;
+        LocalDateTime last = LocalDateTime.ofInstant(lastCompletedAt, ZoneId.systemDefault());
+        return ts.isAfter(last);
+    }
+
+    private boolean valuesDiffer(Object a, Object b) {
+        // treat null vs non-null as different; otherwise use equals
+        if (a == b) return false;
+        if (a == null || b == null) return true;
+        // Special-case BigDecimal (scale may differ) if needed
+        try {
+            if (a instanceof java.math.BigDecimal && b instanceof java.math.BigDecimal) {
+                return ((java.math.BigDecimal) a).compareTo((java.math.BigDecimal) b) != 0;
+            }
+        } catch (Throwable ignore) {}
+        return !a.equals(b);
+    }
+
+    // --- New: Sync to SqlServer ---
     @SuppressWarnings("unchecked")
     public void syncToSqlServer(List<?> data, String entityName) {
         final List<?> payload = (data == null) ? List.of() : data;
@@ -1101,18 +1232,9 @@ public class DataSyncScheduler {
                     OrderItem ni = new OrderItem();
                     ni.setOrderId(it.getOrderId());
                     ni.setProductId(it.getProductId());
-                    if (it.getOrder() != null && it.getOrder().getOrderId() != null) {
-                        Order o = new Order();
-                        o.setOrderId(it.getOrder().getOrderId());
-                        ni.setOrder(o);
-                    }
-                    if (it.getProduct() != null && it.getProduct().getProductId() != null) {
-                        Product p = new Product();
-                        p.setProductId(it.getProduct().getProductId());
-                        ni.setProduct(p);
-                    }
-                    ni.setQuantity(it.getQuantity());
-                    ni.setUnitPrice(it.getUnitPrice());
+                    if (it.getOrder() != null && it.getOrder().getOrderId() != null) { Order o = new Order(); o.setOrderId(it.getOrder().getOrderId()); ni.setOrder(o); }
+                    if (it.getProduct() != null && it.getProduct().getProductId() != null) { Product p = new Product(); p.setProductId(it.getProduct().getProductId()); ni.setProduct(p); }
+                    ni.setQuantity(it.getQuantity()); ni.setUnitPrice(it.getUnitPrice());
                     return ni;
                 }).collect(Collectors.toList());
                 runSaveAllWithTimeout(() -> sqlServerOrderItemRepository.saveAll(itemsToSave), "SqlServer", "OrderItems", count);
@@ -1123,23 +1245,14 @@ public class DataSyncScheduler {
                     Payment np = new Payment();
                     np.setPaymentId(p.getPaymentId());
                     Order o = new Order(); o.setOrderId(p.getOrder().getOrderId()); np.setOrder(o);
-                    np.setAmount(p.getAmount());
-                    np.setPaymentMethod(p.getPaymentMethod());
-                    np.setStatus(p.getStatus());
-                    np.setPaidAt(p.getPaidAt());
-                    np.setCreatedAt(p.getCreatedAt());
+                    np.setAmount(p.getAmount()); np.setPaymentMethod(p.getPaymentMethod()); np.setStatus(p.getStatus()); np.setPaidAt(p.getPaidAt()); np.setCreatedAt(p.getCreatedAt());
                     return np;
                 }).collect(Collectors.toList());
                 runSaveAllWithTimeout(() -> sqlServerPaymentRepository.saveAll(paysToSave), "SqlServer", "Payments", count);
                 break;
             case "IdSequence":
                 logger.info("SqlServer: scheduling save of {} IdSequence rows", count);
-                List<IdSequence> seqToSave = ((List<IdSequence>) payload).stream().map(s -> {
-                    IdSequence ns = new IdSequence();
-                    ns.setKey(s.getKey());
-                    ns.setNextVal(s.getNextVal());
-                    return ns;
-                }).collect(Collectors.toList());
+                List<IdSequence> seqToSave = ((List<IdSequence>) payload).stream().map(s -> { IdSequence ns = new IdSequence(); ns.setKey(s.getKey()); ns.setNextVal(s.getNextVal()); return ns; }).collect(Collectors.toList());
                 runSaveAllWithTimeout(() -> sqlServerIdSequenceRepository.saveAll(seqToSave), "SqlServer", "IdSequence", count);
                 break;
             default:
